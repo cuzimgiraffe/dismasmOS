@@ -3,9 +3,7 @@
 
 #include "types.h"
 
-/* ============================================================================
- * 64-Bit Inline Assembly Port I/O Wrappers (Freestanding x86_64)
- * ============================================================================ */
+/* Read/write port I/O wrappers */
 #ifndef PORT_IO_WRAPPERS_DEFINED
 #define PORT_IO_WRAPPERS_DEFINED
 
@@ -35,9 +33,7 @@ static inline void io_wait(void) {
 
 #endif /* PORT_IO_WRAPPERS_DEFINED */
 
-/* ============================================================================
- * Primary & Secondary IDE / ATA Controller I/O Ports
- * ============================================================================ */
+/* IDE controller base ports */
 #define ATA_PRIMARY_IO           0x1F0
 #define ATA_PRIMARY_CTRL         0x3F6
 #define ATA_SECONDARY_IO         0x170
@@ -69,50 +65,50 @@ static inline void io_wait(void) {
 #define ATA_PRIMARY_ALT_STATUS   0x3F6
 #define ATA_PRIMARY_DEV_CTL      0x3F6
 
-/* ATA Device Control Register Bits (Control Base: 0x3F6 / 0x376) */
-#define ATA_CTL_NIEN             0x02  /* Disable interrupts (pure PIO polling) */
-#define ATA_CTL_SRST             0x04  /* Software Reset */
+/* ATA device control register bits */
+#define ATA_CTL_NIEN             0x02  /* Disable ATA interrupts */
+#define ATA_CTL_SRST             0x04  /* Software reset */
 
-/* ATA Status Register Bits (Command Base + 7) */
-#define ATA_SR_ERR               0x01  /* Error */
-#define ATA_SR_DRQ               0x08  /* Data Request ready */
-#define ATA_SR_SRV               0x10  /* Overlapped Mode Service Request */
-#define ATA_SR_DF                0x20  /* Drive Fault */
-#define ATA_SR_DRDY              0x40  /* Drive Ready */
-#define ATA_SR_BSY               0x80  /* Drive Busy */
+/* ATA status register bits */
+#define ATA_SR_ERR               0x01  /* Error flag */
+#define ATA_SR_DRQ               0x08  /* Data request ready */
+#define ATA_SR_SRV               0x10  /* Service request */
+#define ATA_SR_DF                0x20  /* Drive fault */
+#define ATA_SR_DRDY              0x40  /* Drive ready */
+#define ATA_SR_BSY               0x80  /* Drive busy */
 
-/* ATA Commands */
-#define ATA_CMD_IDENTIFY         0xEC  /* ATA IDENTIFY DEVICE */
-#define ATA_CMD_READ_PIO         0x20  /* LBA28 Read Sectors */
-#define ATA_CMD_READ_PIO_EXT     0x24  /* LBA48 Read Sectors Ext */
-#define ATA_CMD_WRITE_PIO        0x30  /* LBA28 Write Sectors */
-#define ATA_CMD_WRITE_PIO_EXT    0x34  /* LBA48 Write Sectors Ext */
-#define ATA_CMD_CACHE_FLUSH      0xE7  /* LBA28 Flush Cache */
-#define ATA_CMD_CACHE_FLUSH_EXT  0xEA  /* LBA48 Flush Cache Ext */
+/* ATA command opcodes */
+#define ATA_CMD_IDENTIFY         0xEC  /* Identify device */
+#define ATA_CMD_READ_PIO         0x20  /* LBA28 read sectors */
+#define ATA_CMD_READ_PIO_EXT     0x24  /* LBA48 read sectors */
+#define ATA_CMD_WRITE_PIO        0x30  /* LBA28 write sectors */
+#define ATA_CMD_WRITE_PIO_EXT    0x34  /* LBA48 write sectors */
+#define ATA_CMD_CACHE_FLUSH      0xE7  /* LBA28 flush cache */
+#define ATA_CMD_CACHE_FLUSH_EXT  0xEA  /* LBA48 flush cache */
 
 #define ATA_SECTOR_SIZE          512U
 #define ATA_MAX_DRIVES           4
 
-/* Hardware Media Classification (Linux libata / udev conventions) */
+/* Drive media type enum */
 enum ata_media_type {
     ATA_MEDIA_UNKNOWN = 0,
-    ATA_MEDIA_VHD     = 1,  /* Virtual Disk      -> Tag VHD001..VHD999 */
-    ATA_MEDIA_HDD     = 2,  /* Physical HDD      -> Tag HD001..HD999   */
-    ATA_MEDIA_SSD     = 3   /* Physical SSD      -> Tag SD001..SD999   */
+    ATA_MEDIA_VHD     = 1,  /* Virtual disk tag */
+    ATA_MEDIA_HDD     = 2,  /* Physical HDD tag */
+    ATA_MEDIA_SSD     = 3   /* Physical SSD tag */
 };
 
-/* Detected Drive Metadata (ATA IDENTIFY) */
+/* Detected ATA drive metadata */
 struct ata_drive_info {
     uint8_t  present;
-    uint8_t  slot;                  /* 0..3 (Primary Master/Slave, Secondary Master/Slave) */
-    uint16_t io_base;               /* 0x1F0 or 0x170 */
-    uint16_t ctrl_base;             /* 0x3F6 or 0x376 */
-    uint8_t  is_slave;              /* 0 = Master, 1 = Slave */
+    uint8_t  slot;                  /* Bus slot 0..3 */
+    uint16_t io_base;               /* Channel IO base */
+    uint16_t ctrl_base;             /* Channel control base */
+    uint8_t  is_slave;              /* Master=0, Slave=1 */
     uint8_t  lba48_supported;
-    uint8_t  media_type;            /* enum ata_media_type */
-    uint16_t rotation_rate;         /* ATA IDENTIFY Word 217 (0x0001 = SSD, >=0x0401 = RPM) */
-    char     dev_name[12];          /* Linux device node, e.g. "/dev/sda" */
-    char     tag[8];                /* Persistent tag: VHD001..999, HD001..999, SD001..999 */
+    uint8_t  media_type;            /* Media class enum */
+    uint16_t rotation_rate;         /* IDENTIFY word 217 */
+    char     dev_name[12];          /* Device node name */
+    char     tag[8];                /* Persistent drive tag */
     char     model[41];
     char     serial[21];
     uint64_t total_sectors;

@@ -2,13 +2,22 @@
 .section .text
 .global idt_load
 .global isr_kbd_entry
+.global isr_mouse_entry
+.global isr_syscall_entry
+.global isr_exc_noerr
+.global isr_exc_err
 .global isr_default
 .extern kbd_handler
+.extern mouse_handler
+.extern syscall_handler
+.extern exc_handler
 
+/* Load 64-bit IDT descriptor */
 idt_load:
     lidt (%rdi)
     ret
 
+/* Acknowledge unhandled PIC IRQs */
 isr_default:
     push %rax
     movb $0x20, %al
@@ -17,6 +26,32 @@ isr_default:
     pop %rax
     iretq
 
+/* CPU exception without error code */
+isr_exc_noerr:
+    pushq $0
+    mov $0, %rdi
+    mov (%rsp), %rsi
+    mov 8(%rsp), %rdx
+    and $-16, %rsp
+    cld
+    call exc_handler
+    cli
+1:  hlt
+    jmp 1b
+
+/* CPU exception with error code */
+isr_exc_err:
+    mov $1, %rdi
+    mov (%rsp), %rsi
+    mov 8(%rsp), %rdx
+    and $-16, %rsp
+    cld
+    call exc_handler
+    cli
+2:  hlt
+    jmp 2b
+
+/* PS/2 keyboard IRQ1 stub */
 isr_kbd_entry:
     push %rax
     push %rcx
@@ -52,9 +87,7 @@ isr_kbd_entry:
     pop %rax
     iretq
 
-.global isr_mouse_entry
-.extern mouse_handler
-
+/* PS/2 mouse IRQ12 stub */
 isr_mouse_entry:
     push %rax
     push %rcx
@@ -90,9 +123,7 @@ isr_mouse_entry:
     pop %rax
     iretq
 
-.global isr_syscall_entry
-.extern syscall_handler
-
+/* Software int 0x80 syscall stub */
 isr_syscall_entry:
     push %rax
     push %rcx
@@ -145,6 +176,7 @@ compasm_in_exec:
 .global compasm_exec_trampoline
 .global compasm_longjmp_exit
 
+/* Execute user code safely */
 compasm_exec_trampoline:
     push %rbx
     push %rbp
@@ -166,6 +198,7 @@ compasm_exec_trampoline:
     sub $8, %rsp
     call *%r11
 .Lcompasm_done:
+    cld
     movq $0, compasm_in_exec(%rip)
     mov compasm_saved_rsp(%rip), %rsp
     pop %r15
@@ -176,6 +209,7 @@ compasm_exec_trampoline:
     pop %rbx
     ret
 
+/* Unwind stack back to shell */
 compasm_longjmp_exit:
     mov %rdi, %rax
     sti

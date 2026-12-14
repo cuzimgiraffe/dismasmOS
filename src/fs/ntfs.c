@@ -4,7 +4,7 @@
 #include "string.h"
 #include "heap.h"
 
-/* Compile-time verification of packed on-disk NTFS 3.1 structure sizes */
+/* Verify packed NTFS struct sizes */
 _Static_assert(sizeof(struct ntfs_vbr) == 512, "NTFS VBR must be strictly 512 bytes");
 _Static_assert(sizeof(struct ntfs_mft_record_header) == 48, "MFT Record Header must be 48 bytes");
 _Static_assert(sizeof(struct ntfs_attr_resident) == 24, "Resident Attribute Header must be 24 bytes");
@@ -12,19 +12,19 @@ _Static_assert(sizeof(struct ntfs_attr_nonresident) == 64, "Non-Resident Attribu
 
 #define ALIGN8(x) (((x) + 7ULL) & ~7ULL)
 
-/* Fixed metadata timestamp (2026-10-25 UTC in 100ns ticks since 1601-01-01) */
+/* Default NTFS 100ns timestamp */
 #define NTFS_DEFAULT_FILETIME 0x01DC43E080000000ULL
 
-/* Static state of the active mounted NTFS volume */
+/* Active mounted volume state */
 static struct ntfs_volume_info g_vol;
 static struct ntfs_extent      g_mft_extents[NTFS_MAX_EXTENTS];
 static int                     g_mft_extent_count = 0;
 
-/* Static BSS scratch buffers (preserves the 32 KiB kernel stack) */
+/* Static sector scratch buffers */
 static uint8_t g_sector_buf[ATA_SECTOR_SIZE];
 static uint8_t g_zero_sector[ATA_SECTOR_SIZE];
 
-/* MBR Partition Entry (fallback for partitioned disk images) */
+/* MBR partition table entry */
 struct mbr_part_entry {
     uint8_t  status;
     uint8_t  chs_first[3];
@@ -34,9 +34,7 @@ struct mbr_part_entry {
     uint32_t sector_count;
 } __attribute__((packed));
 
-/* ============================================================================
- * Freestanding Memory, Hex UUID, & UTF-16LE Helpers
- * ============================================================================ */
+/* Memory and UTF-16LE helpers */
 
 static int ntfs_memcmp(const void *s1, const void *s2, size_t n) {
     const uint8_t *p1 = (const uint8_t *)s1;
@@ -141,7 +139,7 @@ static int ntfs_name_equals_utf16(const char *ascii, const void *u16_raw, size_t
     return 1;
 }
 
-/* Case-insensitive UTF-16LE comparator for $I30 B-Tree sort order */
+/* Case-insensitive UTF-16LE name comparator */
 static int ntfs_cmp_utf16_ci(const void *a_raw, size_t alen, const void *b_raw, size_t blen) {
     size_t min_len = (alen < blen) ? alen : blen;
     for (size_t i = 0; i < min_len; i++) {
@@ -156,7 +154,7 @@ static int ntfs_cmp_utf16_ci(const void *a_raw, size_t alen, const void *b_raw, 
     return 0;
 }
 
-/* Strip optional path prefixes such as "/" or "/ntfs/" */
+/* Strip optional leading path prefixes */
 static const char *ntfs_normalize_filename(const char *path) {
     if (!path) {
         return "";
@@ -170,17 +168,19 @@ static const char *ntfs_normalize_filename(const char *path) {
     return path;
 }
 
+/* Check attribute name equals "$I30" */
 static int ntfs_attr_name_is_i30(const struct ntfs_attr_header *attr) {
     if (attr->name_length != 4) {
+        return 0;
+    }
+    if ((uint32_t)attr->name_offset + 8U > attr->length) {
         return 0;
     }
     const uint16_t *n = (const uint16_t *)((const uint8_t *)attr + attr->name_offset);
     return (n[0] == '$' && n[1] == 'I' && n[2] == '3' && n[3] == '0');
 }
 
-/* ============================================================================
- * Multi-Sector Update Sequence Array (USA) Fixup Logic (Read & Write)
- * ============================================================================ */
+/* USA multi-sector fixup helpers */
 
 static int ntfs_usa_unfixup(uint8_t *buf, uint32_t size, uint16_t usa_offset, uint16_t usa_count) {
     uint32_t sectors = size / ATA_SECTOR_SIZE;
@@ -228,9 +228,7 @@ static int ntfs_usa_apply_fixup(uint8_t *buf, uint32_t size, uint16_t usa_offset
     return 0;
 }
 
-/* ============================================================================
- * Runlist Decoding & Encoding (Non-Resident Extents)
- * ============================================================================ */
+/* Runlist decode and encode */
 
 int ntfs_decode_runlist(const uint8_t *runlist, size_t max_bytes,
                         struct ntfs_extent *extents, int max_extents) {
@@ -373,9 +371,7 @@ static int ntfs_vcn_to_lcn(const struct ntfs_extent *extents, int ext_count,
     return -1;
 }
 
-/* ============================================================================
- * Attribute Search Within a 1024-Byte MFT Record
- * ============================================================================ */
+/* Find attribute in MFT record */
 
 static struct ntfs_attr_header *ntfs_find_attr(uint8_t *mft_rec, uint32_t type, int require_unnamed, int require_i30) {
     struct ntfs_mft_record_header *hdr = (struct ntfs_mft_record_header *)mft_rec;
@@ -409,15 +405,13 @@ static struct ntfs_attr_header *ntfs_find_attr(uint8_t *mft_rec, uint32_t type, 
     return NULL;
 }
 
-/* ============================================================================
- * MFT Record Read & Write (with USA Fixups & $MFTMirr Synchronization)
- * ============================================================================ */
+/* MFT record read/write helpers */
 
 static int ntfs_mft_record_lba(uint64_t record_num, uint64_t *out_lba) {
     uint64_t byte_off = record_num * (uint64_t)g_vol.mft_record_size;
 
     if (g_mft_extent_count == 0) {
-        /* Bootstrap load of Record 0 ($MFT itself) directly via mft_start_lba */
+        /* Bootstrap load for record 0 */
         *out_lba = g_vol.mft_start_lba + (byte_off / ATA_SECTOR_SIZE);
         return 0;
     }
@@ -489,7 +483,7 @@ int ntfs_write_mft_record(uint64_t record_num, const void *buf_in) {
         return -1;
     }
 
-    /* Mirror system records 0..3 into $MFTMirr for NTFS consistency */
+    /* Mirror records 0..3 into $MFTMirr */
     if (record_num < 4ULL && g_vol.mft_mirr_lcn > 0) {
         uint64_t mirr_lba = ntfs_lcn_to_lba(g_vol.mft_mirr_lcn) + record_num * (uint64_t)secs;
         (void)ata_write_sectors(mirr_lba, secs, disk_rec);
@@ -512,6 +506,9 @@ static int ntfs_reload_mft_runs(void) {
     }
 
     struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)data_attr;
+    if (nr->runlist_offset >= data_attr->length) {
+        return -1;
+    }
     const uint8_t *rl = (const uint8_t *)data_attr + nr->runlist_offset;
     size_t max_rl = data_attr->length - nr->runlist_offset;
 
@@ -525,9 +522,7 @@ static int ntfs_reload_mft_runs(void) {
     return 0;
 }
 
-/* ============================================================================
- * $Volume Label Read & Write (MFT Record 3, $VOLUME_NAME Attribute 0x60)
- * ============================================================================ */
+/* Read or update $Volume label */
 
 int ntfs_get_volume_label(char *out, size_t max_len) {
     if (!out || max_len == 0) {
@@ -546,6 +541,9 @@ int ntfs_get_volume_label(char *out, size_t max_len) {
     }
 
     struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)vn_attr;
+    if ((uint64_t)res->value_offset + (uint64_t)res->value_length > (uint64_t)vn_attr->length) {
+        return -1;
+    }
     size_t u16_chars = res->value_length / 2U;
     ntfs_utf16_to_ascii((const uint8_t *)vn_attr + res->value_offset, u16_chars, out, max_len);
     return 0;
@@ -588,7 +586,7 @@ int ntfs_set_volume_label(const char *label) {
         res->value_offset  = 24U;
         mhdr->bytes_in_use = mhdr->bytes_in_use - old_len + new_attr_len;
     } else {
-        /* Insert 0x60 ($VOLUME_NAME) in ascending order before first attr > 0x60 */
+        /* Insert sorted $VOLUME_NAME attribute */
         if (mhdr->bytes_in_use + new_attr_len > mhdr->bytes_allocated) {
             return -1;
         }
@@ -626,9 +624,7 @@ int ntfs_set_volume_label(const char *label) {
     return 0;
 }
 
-/* ============================================================================
- * 1. NTFS Initialization & VBR Parsing: ntfs_init_slot() / ntfs_init()
- * ============================================================================ */
+/* Mount NTFS volume from slot */
 
 int ntfs_init_slot(int slot, int quiet) {
     memset(&g_vol, 0, sizeof(g_vol));
@@ -652,7 +648,7 @@ int ntfs_init_slot(int slot, int quiet) {
     struct ntfs_vbr *vbr = (struct ntfs_vbr *)g_sector_buf;
 
     if (ntfs_memcmp(vbr->oem_id, NTFS_OEM_ID, 8) != 0) {
-        /* Check if an MBR partition table with partition type 0x07 (NTFS) exists */
+        /* Scan MBR for NTFS partition */
         uint16_t mbr_sig = *(uint16_t *)(g_sector_buf + 0x1FE);
         if (mbr_sig == 0xAA55) {
             struct mbr_part_entry *parts = (struct mbr_part_entry *)(g_sector_buf + 0x1BE);
@@ -788,9 +784,7 @@ const struct ntfs_volume_info *ntfs_get_volume_info(void) {
     return &g_vol;
 }
 
-/* ============================================================================
- * Cluster Allocation & Deallocation via $Bitmap (MFT Record 6)
- * ============================================================================ */
+/* Cluster allocation via $Bitmap */
 
 static int ntfs_zero_clusters(uint64_t start_lcn, uint64_t cluster_count) {
     uint64_t start_lba = ntfs_lcn_to_lba(start_lcn);
@@ -818,9 +812,12 @@ static int ntfs_bitmap_alloc_clusters(uint64_t needed, uint64_t preferred_lcn, u
         return -1;
     }
 
-    /* Case A: Resident $Bitmap $DATA (tiny volumes) */
+    /* Resident $Bitmap cluster search */
     if (!data_attr->non_resident) {
         struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)data_attr;
+        if ((uint64_t)res->value_offset + (uint64_t)res->value_length > (uint64_t)data_attr->length) {
+            return -1;
+        }
         uint8_t *bm = (uint8_t *)data_attr + res->value_offset;
         uint64_t max_bits = (uint64_t)res->value_length * 8ULL;
         if (max_bits > g_vol.total_clusters) {
@@ -854,8 +851,11 @@ static int ntfs_bitmap_alloc_clusters(uint64_t needed, uint64_t preferred_lcn, u
         return -1;
     }
 
-    /* Case B: Standard Non-Resident $Bitmap $DATA */
+    /* Non-resident $Bitmap $DATA */
     struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)data_attr;
+    if (nr->runlist_offset >= data_attr->length) {
+        return -1;
+    }
     struct ntfs_extent bm_exts[NTFS_MAX_EXTENTS];
     int bm_ext_cnt = ntfs_decode_runlist((const uint8_t *)data_attr + nr->runlist_offset,
                                          data_attr->length - nr->runlist_offset,
@@ -867,7 +867,7 @@ static int ntfs_bitmap_alloc_clusters(uint64_t needed, uint64_t preferred_lcn, u
     uint64_t total_bm_bytes = nr->real_size;
     size_t alloc_sz = (size_t)ALIGN8(total_bm_bytes + ATA_SECTOR_SIZE);
     if (alloc_sz > 262144U) {
-        alloc_sz = 262144U; /* Covers > 2.1M clusters (8 GiB @ 4 KiB) per pass */
+        alloc_sz = 262144U; /* Cap scan buffer at 256 KiB */
     }
 
     uint8_t *bm_buf = (uint8_t *)malloc(alloc_sz);
@@ -904,7 +904,7 @@ static int ntfs_bitmap_alloc_clusters(uint64_t needed, uint64_t preferred_lcn, u
     uint64_t chosen = 0;
     int found = 0;
 
-    /* 1. Try contiguous allocation immediately after preferred_lcn */
+    /* Try preferred contiguous cluster run */
     if (preferred_lcn >= 2 && preferred_lcn + needed <= max_clusters) {
         int ok = 1;
         for (uint64_t b = preferred_lcn; b < preferred_lcn + needed; b++) {
@@ -919,7 +919,7 @@ static int ntfs_bitmap_alloc_clusters(uint64_t needed, uint64_t preferred_lcn, u
         }
     }
 
-    /* 2. Search for any contiguous free cluster range */
+    /* Scan bitmap for free run */
     if (!found) {
         uint64_t start_search = (g_vol.mft_lcn + 16ULL < max_clusters) ? (g_vol.mft_lcn + 16ULL) : 2ULL;
         for (int pass = 0; pass < 2 && !found; pass++) {
@@ -997,14 +997,21 @@ static int ntfs_bitmap_free_clusters(uint64_t start_lcn, uint64_t count) {
 
     if (!data_attr->non_resident) {
         struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)data_attr;
+        if ((uint64_t)res->value_offset + (uint64_t)res->value_length > (uint64_t)data_attr->length) {
+            return -1;
+        }
         uint8_t *bm = (uint8_t *)data_attr + res->value_offset;
-        for (uint64_t b = start_lcn; b < start_lcn + count; b++) {
+        uint64_t max_bits = (uint64_t)res->value_length * 8ULL;
+        for (uint64_t b = start_lcn; b < start_lcn + count && b < max_bits; b++) {
             bm[b >> 3] &= (uint8_t)~(1U << (b & 7));
         }
         return ntfs_write_mft_record(NTFS_MFT_REC_BITMAP, bm_rec);
     }
 
     struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)data_attr;
+    if (nr->runlist_offset >= data_attr->length) {
+        return -1;
+    }
     struct ntfs_extent bm_exts[NTFS_MAX_EXTENTS];
     int bm_ext_cnt = ntfs_decode_runlist((const uint8_t *)data_attr + nr->runlist_offset,
                                          data_attr->length - nr->runlist_offset,
@@ -1046,9 +1053,7 @@ static int ntfs_bitmap_free_clusters(uint64_t start_lcn, uint64_t count) {
     return 0;
 }
 
-/* ============================================================================
- * Physical Runlist Cluster Data Write
- * ============================================================================ */
+/* Write payload bytes to extents */
 
 static int ntfs_write_data_to_extents(const struct ntfs_extent *extents, int ext_count,
                                       const void *data, size_t size) {
@@ -1114,9 +1119,7 @@ static int ntfs_write_data_to_extents(const struct ntfs_extent *extents, int ext
     return 0;
 }
 
-/* ============================================================================
- * Root Directory ($I30 in MFT Record 5): Size Sync & Sorted Entry Insertion
- * ============================================================================ */
+/* Root directory $I30 helpers */
 
 static void ntfs_update_entries_size_in_node(struct ntfs_index_header *ihdr,
                                              uint64_t target_mft_rec,
@@ -1154,18 +1157,23 @@ static void ntfs_dir_sync_file_size(uint64_t target_mft_rec, uint64_t real_sz, u
     struct ntfs_attr_header *ir_attr = ntfs_find_attr(root_rec, NTFS_ATTR_INDEX_ROOT, 0, 1);
     if (ir_attr && !ir_attr->non_resident) {
         struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)ir_attr;
-        struct ntfs_index_root *ir = (struct ntfs_index_root *)((uint8_t *)ir_attr + res->value_offset);
-        int mod = 0;
-        ntfs_update_entries_size_in_node(&ir->index_hdr, target_mft_rec, real_sz, alloc_sz, &mod);
-        if (mod) {
-            (void)ntfs_write_mft_record(NTFS_MFT_REC_ROOT, root_rec);
-            return;
+        if ((uint64_t)res->value_offset + sizeof(struct ntfs_index_root) <= (uint64_t)ir_attr->length) {
+            struct ntfs_index_root *ir = (struct ntfs_index_root *)((uint8_t *)ir_attr + res->value_offset);
+            int mod = 0;
+            ntfs_update_entries_size_in_node(&ir->index_hdr, target_mft_rec, real_sz, alloc_sz, &mod);
+            if (mod) {
+                (void)ntfs_write_mft_record(NTFS_MFT_REC_ROOT, root_rec);
+                return;
+            }
         }
     }
 
     struct ntfs_attr_header *ia_attr = ntfs_find_attr(root_rec, NTFS_ATTR_INDEX_ALLOCATION, 0, 1);
     if (ia_attr && ia_attr->non_resident) {
         struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)ia_attr;
+        if (nr->runlist_offset >= ia_attr->length) {
+            return;
+        }
         struct ntfs_extent exts[NTFS_MAX_EXTENTS];
         int ext_cnt = ntfs_decode_runlist((const uint8_t *)ia_attr + nr->runlist_offset,
                                           ia_attr->length - nr->runlist_offset,
@@ -1282,9 +1290,12 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
     memcpy(entry_buf + sizeof(struct ntfs_index_entry_header), fn_payload, fn_payload_len);
 
     struct ntfs_attr_resident *ir_res = (struct ntfs_attr_resident *)ir_attr;
+    if ((uint64_t)ir_res->value_offset + sizeof(struct ntfs_index_root) > (uint64_t)ir_attr->length) {
+        return -1;
+    }
     struct ntfs_index_root *ir = (struct ntfs_index_root *)((uint8_t *)ir_attr + ir_res->value_offset);
 
-    /* Case 1: Small Directory ($INDEX_ROOT directly in MFT Record 5) */
+    /* Insert into resident small index */
     if ((ir->index_hdr.flags & NTFS_INDEX_FLAG_LARGE) == 0) {
         if (mhdr->bytes_in_use + entry_len <= mhdr->bytes_allocated) {
             uint32_t attr_end_off = (uint32_t)((uint8_t *)ir_attr - root_rec) + ir_attr->length;
@@ -1305,7 +1316,7 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
             return ntfs_write_mft_record(NTFS_MFT_REC_ROOT, root_rec);
         }
 
-        /* Small Index full -> Promote to Large Index (4096-byte INDX block) */
+        /* Promote full index to INDX */
         uint32_t cl_per_blk = g_vol.index_block_size / g_vol.bytes_per_cluster;
         if (cl_per_blk == 0) cl_per_blk = 1;
 
@@ -1316,6 +1327,7 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
 
         uint8_t *indx_buf = (uint8_t *)malloc(g_vol.index_block_size);
         if (!indx_buf) {
+            (void)ntfs_bitmap_free_clusters(idx_lcn, cl_per_blk);
             return -1;
         }
         memset(indx_buf, 0, g_vol.index_block_size);
@@ -1341,16 +1353,19 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
 
         if (ntfs_insert_entry_into_index_hdr(&ibh->index_hdr, entry_buf, entry_len, u16_name, u16_len) != 0) {
             free(indx_buf);
+            (void)ntfs_bitmap_free_clusters(idx_lcn, cl_per_blk);
             return -1;
         }
 
         if (ntfs_usa_apply_fixup(indx_buf, g_vol.index_block_size, ibh->usa_offset, ibh->usa_count) != 0) {
             free(indx_buf);
+            (void)ntfs_bitmap_free_clusters(idx_lcn, cl_per_blk);
             return -1;
         }
 
         if (ata_write_sectors(ntfs_lcn_to_lba(idx_lcn), g_vol.index_block_size / ATA_SECTOR_SIZE, indx_buf) != 0) {
             free(indx_buf);
+            (void)ntfs_bitmap_free_clusters(idx_lcn, cl_per_blk);
             return -1;
         }
         free(indx_buf);
@@ -1363,6 +1378,7 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
         uint8_t rl_buf[16];
         int rl_len = ntfs_encode_runlist(&ia_ext, 1, rl_buf, sizeof(rl_buf));
         if (rl_len <= 0) {
+            (void)ntfs_bitmap_free_clusters(idx_lcn, cl_per_blk);
             return -1;
         }
 
@@ -1370,6 +1386,7 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
         uint32_t bm_len = 40U;
 
         if (ir_off + new_ir_len + ia_len + bm_len + 8U > mhdr->bytes_allocated) {
+            (void)ntfs_bitmap_free_clusters(idx_lcn, cl_per_blk);
             return -1;
         }
 
@@ -1430,13 +1447,16 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
         return ntfs_write_mft_record(NTFS_MFT_REC_ROOT, root_rec);
     }
 
-    /* Case 2: Large Directory ($INDEX_ALLOCATION already present) */
+    /* Large directory $INDEX_ALLOCATION */
     struct ntfs_attr_header *ia_attr = ntfs_find_attr(root_rec, NTFS_ATTR_INDEX_ALLOCATION, 0, 1);
     if (!ia_attr || !ia_attr->non_resident) {
         return -1;
     }
 
     struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)ia_attr;
+    if (nr->runlist_offset >= ia_attr->length) {
+        return -1;
+    }
     struct ntfs_extent exts[NTFS_MAX_EXTENTS];
     int ext_cnt = ntfs_decode_runlist((const uint8_t *)ia_attr + nr->runlist_offset,
                                       ia_attr->length - nr->runlist_offset,
@@ -1493,9 +1513,7 @@ static int ntfs_dir_add_root_entry(uint64_t child_mft_ref,
     return inserted ? 0 : -1;
 }
 
-/* ============================================================================
- * 2. File Lookup & Read (Resident & Non-Resident Runlists)
- * ============================================================================ */
+/* File lookup and read */
 
 static int ntfs_inspect_record(uint64_t rec_num, uint8_t *rec_buf,
                                const char *match_name, struct ntfs_file_info *out_info) {
@@ -1523,8 +1541,17 @@ static int ntfs_inspect_record(uint64_t rec_num, uint8_t *rec_buf,
 
         if (attr->type == NTFS_ATTR_FILE_NAME && !attr->non_resident) {
             struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)attr;
+            if ((uint64_t)res->value_offset + (uint64_t)res->value_length > (uint64_t)attr->length ||
+                res->value_length < sizeof(struct ntfs_attr_filename)) {
+                off += attr->length;
+                continue;
+            }
             const struct ntfs_attr_filename *fn =
                 (const struct ntfs_attr_filename *)(rec_buf + off + res->value_offset);
+            if (sizeof(struct ntfs_attr_filename) + (size_t)fn->name_length * 2U > res->value_length) {
+                off += attr->length;
+                continue;
+            }
             uint64_t parent_rec = fn->parent_directory & 0x0000FFFFFFFFFFFFULL;
 
             if (parent_rec == NTFS_MFT_REC_ROOT) {
@@ -1608,7 +1635,7 @@ int ntfs_list_root(struct ntfs_file_info *entries, int max_entries) {
 
     for (uint64_t r = 0; r < g_vol.mft_total_records && count < max_entries; r++) {
         if (r < 16ULL) {
-            continue; /* Hide NTFS system metadata records ($MFT, $Volume, etc.) */
+            continue; /* Skip system metadata records */
         }
         if (ntfs_read_mft_record(r, rec_buf) != 0) {
             continue;
@@ -1645,9 +1672,12 @@ int64_t ntfs_read_file(const char *filename, void *buffer, size_t max_size) {
         return -1;
     }
 
-    /* Case 1: Resident $DATA attribute */
+    /* Resident $DATA payload copy */
     if (!data_attr->non_resident) {
         struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)data_attr;
+        if ((uint64_t)res->value_offset + (uint64_t)res->value_length > (uint64_t)data_attr->length) {
+            return -1;
+        }
         size_t to_copy = res->value_length;
         if (to_copy > max_size) {
             to_copy = max_size;
@@ -1658,9 +1688,12 @@ int64_t ntfs_read_file(const char *filename, void *buffer, size_t max_size) {
         return (int64_t)to_copy;
     }
 
-    /* Case 2: Non-Resident $DATA attribute */
+    /* Non-resident $DATA runlist read */
     struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)data_attr;
     if (data_attr->flags & (NTFS_ATTR_FLAG_COMPRESSED | NTFS_ATTR_FLAG_ENCRYPTED)) {
+        return -1;
+    }
+    if (nr->runlist_offset >= data_attr->length) {
         return -1;
     }
 
@@ -1714,9 +1747,7 @@ int64_t ntfs_read_file(const char *filename, void *buffer, size_t max_size) {
     return (int64_t)target_bytes;
 }
 
-/* ============================================================================
- * 3. Persistent File Write / Overwrite / Resize & Creation
- * ============================================================================ */
+/* Persistent file write and create */
 
 static void ntfs_update_mft_filename_sizes(uint8_t *rec_buf, uint64_t real_sz, uint64_t alloc_sz) {
     struct ntfs_mft_record_header *hdr = (struct ntfs_mft_record_header *)rec_buf;
@@ -1728,10 +1759,12 @@ static void ntfs_update_mft_filename_sizes(uint8_t *rec_buf, uint64_t real_sz, u
         }
         if (attr->type == NTFS_ATTR_FILE_NAME && !attr->non_resident) {
             struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)attr;
-            struct ntfs_attr_filename *fn =
-                (struct ntfs_attr_filename *)(rec_buf + off + res->value_offset);
-            fn->real_size      = real_sz;
-            fn->allocated_size = alloc_sz;
+            if ((uint64_t)res->value_offset + sizeof(struct ntfs_attr_filename) <= (uint64_t)attr->length) {
+                struct ntfs_attr_filename *fn =
+                    (struct ntfs_attr_filename *)(rec_buf + off + res->value_offset);
+                fn->real_size      = real_sz;
+                fn->allocated_size = alloc_sz;
+            }
         }
         off += attr->length;
     }
@@ -1765,7 +1798,7 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
     uint32_t old_attr_len = data_attr->length;
     uint32_t tail_bytes   = mhdr->bytes_in_use - (attr_off + old_attr_len);
 
-    /* Path A: $DATA is currently RESIDENT */
+    /* Update resident $DATA attribute */
     if (!data_attr->non_resident) {
         struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)data_attr;
         uint16_t val_off = res->value_offset;
@@ -1793,7 +1826,7 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
             return 0;
         }
 
-        /* Promote Resident $DATA -> Non-Resident Runlist */
+        /* Promote resident $DATA to non-resident */
         uint64_t needed_clusters = ((uint64_t)size + g_vol.bytes_per_cluster - 1ULL) / g_vol.bytes_per_cluster;
         if (needed_clusters == 0) needed_clusters = 1;
 
@@ -1804,18 +1837,21 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
 
         struct ntfs_extent ext = { new_lcn, needed_clusters };
         if (ntfs_write_data_to_extents(&ext, 1, data, size) != 0) {
+            (void)ntfs_bitmap_free_clusters(new_lcn, needed_clusters);
             return -1;
         }
 
         uint8_t rl_buf[32];
         int rl_len = ntfs_encode_runlist(&ext, 1, rl_buf, sizeof(rl_buf));
         if (rl_len <= 0) {
+            (void)ntfs_bitmap_free_clusters(new_lcn, needed_clusters);
             return -1;
         }
 
         uint16_t saved_id   = data_attr->attr_id;
         uint32_t new_nr_len = (uint32_t)ALIGN8(64U + (uint32_t)rl_len);
         if (mhdr->bytes_in_use - old_attr_len + new_nr_len > mhdr->bytes_allocated) {
+            (void)ntfs_bitmap_free_clusters(new_lcn, needed_clusters);
             return -1;
         }
 
@@ -1850,8 +1886,11 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
         return 0;
     }
 
-    /* Path B: $DATA is NON-RESIDENT */
+    /* Non-resident $DATA update */
     struct ntfs_attr_nonresident *nr = (struct ntfs_attr_nonresident *)data_attr;
+    if (nr->runlist_offset >= data_attr->length) {
+        return -1;
+    }
     struct ntfs_extent extents[NTFS_MAX_EXTENTS];
     int ext_cnt = ntfs_decode_runlist((const uint8_t *)data_attr + nr->runlist_offset,
                                       data_attr->length - nr->runlist_offset,
@@ -1893,6 +1932,8 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
     }
 
     uint64_t needed_clusters = ((uint64_t)size + g_vol.bytes_per_cluster - 1ULL) / g_vol.bytes_per_cluster;
+    uint64_t added_lcn = 0;
+    uint64_t added_cnt = 0;
 
     if (needed_clusters > cur_clusters) {
         uint64_t extra = needed_clusters - cur_clusters;
@@ -1907,12 +1948,15 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
             extents[ext_cnt - 1].cluster_count += extra;
         } else {
             if (ext_cnt >= NTFS_MAX_EXTENTS) {
+                (void)ntfs_bitmap_free_clusters(alloc_lcn, extra);
                 return -1;
             }
             extents[ext_cnt].lcn           = alloc_lcn;
             extents[ext_cnt].cluster_count = extra;
             ext_cnt++;
         }
+        added_lcn = alloc_lcn;
+        added_cnt = extra;
         cur_clusters = needed_clusters;
     } else if (needed_clusters < cur_clusters) {
         uint64_t to_free = cur_clusters - needed_clusters;
@@ -1933,18 +1977,21 @@ int ntfs_write_file(const char *filename, const void *data, size_t size) {
     }
 
     if (ntfs_write_data_to_extents(extents, ext_cnt, data, size) != 0) {
+        if (added_cnt > 0) (void)ntfs_bitmap_free_clusters(added_lcn, added_cnt);
         return -1;
     }
 
     uint8_t rl_buf[128];
     int rl_len = ntfs_encode_runlist(extents, ext_cnt, rl_buf, sizeof(rl_buf));
     if (rl_len <= 0) {
+        if (added_cnt > 0) (void)ntfs_bitmap_free_clusters(added_lcn, added_cnt);
         return -1;
     }
 
     uint16_t rl_off     = nr->runlist_offset;
     uint32_t new_nr_len = (uint32_t)ALIGN8((uint64_t)rl_off + (uint64_t)rl_len);
     if (mhdr->bytes_in_use - old_attr_len + new_nr_len > mhdr->bytes_allocated) {
+        if (added_cnt > 0) (void)ntfs_bitmap_free_clusters(added_lcn, added_cnt);
         return -1;
     }
 
@@ -1987,6 +2034,9 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
 
     if (!bm_attr->non_resident) {
         struct ntfs_attr_resident *res = (struct ntfs_attr_resident *)bm_attr;
+        if ((uint64_t)res->value_offset + (uint64_t)res->value_length > (uint64_t)bm_attr->length) {
+            return -1;
+        }
         uint8_t *bm = (uint8_t *)bm_attr + res->value_offset;
         uint64_t max_bits = (uint64_t)res->value_length * 8ULL;
 
@@ -2001,7 +2051,7 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
             }
         }
 
-        /* Grow $MFT by 1 cluster (4 MFT records) if preallocated slots are full */
+        /* Grow $MFT by one cluster */
         struct ntfs_attr_header *d_attr = ntfs_find_attr(mft0, NTFS_ATTR_DATA, 1, 0);
         if (!d_attr || !d_attr->non_resident) {
             return -1;
@@ -2023,6 +2073,9 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
             d_attr = ntfs_find_attr(mft0, NTFS_ATTR_DATA, 1, 0);
         }
 
+        if (g_mft_extent_count <= 0) {
+            return -1;
+        }
         uint64_t new_mft_lcn = 0;
         uint64_t pref = g_mft_extents[g_mft_extent_count - 1].lcn +
                         g_mft_extents[g_mft_extent_count - 1].cluster_count;
@@ -2030,10 +2083,14 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
             return -1;
         }
 
+        int saved_ext_count = g_mft_extent_count;
+        uint64_t saved_last_cnt = g_mft_extents[g_mft_extent_count - 1].cluster_count;
+
         if (new_mft_lcn == pref) {
             g_mft_extents[g_mft_extent_count - 1].cluster_count += 1;
         } else {
             if (g_mft_extent_count >= NTFS_MAX_EXTENTS) {
+                (void)ntfs_bitmap_free_clusters(new_mft_lcn, 1);
                 return -1;
             }
             g_mft_extents[g_mft_extent_count].lcn           = new_mft_lcn;
@@ -2045,6 +2102,9 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
         uint8_t rl_buf[128];
         int rl_len = ntfs_encode_runlist(g_mft_extents, g_mft_extent_count, rl_buf, sizeof(rl_buf));
         if (rl_len <= 0) {
+            g_mft_extent_count = saved_ext_count;
+            g_mft_extents[saved_ext_count - 1].cluster_count = saved_last_cnt;
+            (void)ntfs_bitmap_free_clusters(new_mft_lcn, 1);
             return -1;
         }
 
@@ -2052,6 +2112,9 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
         uint32_t old_d_len  = d_attr->length;
         uint32_t new_d_len  = (uint32_t)ALIGN8((uint64_t)nr->runlist_offset + (uint64_t)rl_len);
         if (mhdr->bytes_in_use - old_d_len + new_d_len > mhdr->bytes_allocated) {
+            g_mft_extent_count = saved_ext_count;
+            g_mft_extents[saved_ext_count - 1].cluster_count = saved_last_cnt;
+            (void)ntfs_bitmap_free_clusters(new_mft_lcn, 1);
             return -1;
         }
 
@@ -2084,6 +2147,9 @@ static int ntfs_alloc_mft_slot(uint64_t *out_rec_num) {
     }
 
     struct ntfs_attr_nonresident *bm_nr = (struct ntfs_attr_nonresident *)bm_attr;
+    if (bm_nr->runlist_offset >= bm_attr->length) {
+        return -1;
+    }
     struct ntfs_extent bm_exts[NTFS_MAX_EXTENTS];
     int ext_cnt = ntfs_decode_runlist((const uint8_t *)bm_attr + bm_nr->runlist_offset,
                                       bm_attr->length - bm_nr->runlist_offset,
@@ -2234,7 +2300,7 @@ int ntfs_create_file(const char *filename) {
     memcpy(fn->name, u16_name, u16_len * 2U);
     cur += fn_attr_len;
 
-    /* Attribute 2: $DATA (0x80, initially 0-byte resident) */
+    /* Add empty resident $DATA */
     struct ntfs_attr_resident *da_res = (struct ntfs_attr_resident *)(new_rec + cur);
     da_res->common.type         = NTFS_ATTR_DATA;
     da_res->common.length       = 24U;
@@ -2272,9 +2338,7 @@ int ntfs_write_or_create_file(const char *filename, const void *data, size_t siz
     return ntfs_write_file(filename, data, size);
 }
 
-/* ============================================================================
- * 4. Bare-Metal NTFS 3.1 Formatter (ntfs_format_slot) & Linux Automount Engine
- * ============================================================================ */
+/* NTFS 3.1 formatter and automount */
 
 static uint8_t ntfs_cmos_read(uint8_t reg) {
     outb(0x70, reg);
@@ -2492,7 +2556,7 @@ static int fmt_mft_finish(uint8_t *rec) {
     return ntfs_usa_apply_fixup(rec, NTFS_MAX_MFT_RECORD_SIZE, hdr->usa_offset, hdr->usa_count);
 }
 
-/* Format an entire ATA disk slot with a clean NTFS 3.1 filesystem */
+/* Format ATA slot as NTFS */
 int ntfs_format_slot(int slot, const char *volume_label) {
     const struct ata_drive_info *drv = ata_get_drive_by_slot(slot);
     if (!drv || !drv->present || drv->total_sectors < 2048ULL) {
@@ -2504,13 +2568,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
     uint64_t vol_sectors = (drv->total_sectors - 1ULL) & ~7ULL;
     uint64_t total_clusters = vol_sectors / spc;
 
-    /* Cluster layout:
-     *   LCN 0        : $Boot (VBR at LBA 0)
-     *   LCN 1        : $MFTMirr (mirror of MFT records 0..3)
-     *   LCN 2..3     : $LogFile (2 clusters)
-     *   LCN 4..19    : $MFT (16 clusters = 64 MFT records of 1024 B)
-     *   LCN 20..51   : $UpCase (32 clusters = 128 KiB uppercase table)
-     *   LCN 52..52+N : $Bitmap (cluster allocation bitmap) */
+    /* Fixed metadata cluster layout */
     const uint64_t mft_lcn      = 4ULL;
     const uint64_t mft_clusters = 16ULL;
     const uint64_t mirr_lcn     = 1ULL;
@@ -2531,7 +2589,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
 
     uint64_t uuid = ntfs_generate_volume_uuid(slot, volume_label);
 
-    /* 1. Write 128 KiB $UpCase table at LCN 20..51 (LBA 160..415) */
+    /* Write 128 KiB $UpCase table */
     uint16_t *upcase = (uint16_t *)malloc(131072U);
     if (!upcase) {
         return -1;
@@ -2545,7 +2603,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
     }
     free(upcase);
 
-    /* 2. Stream $Bitmap sectors to LCN 52..52+bm_clusters-1 (batched in 32 KiB chunks) */
+    /* Stream $Bitmap sectors to disk */
     uint8_t *bm_chunk = (uint8_t *)malloc(32768U);
     if (!bm_chunk) {
         return -1;
@@ -2578,7 +2636,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
     }
     free(bm_chunk);
 
-    /* 3. Construct System MFT Records 0..15 (16 KiB) */
+    /* Build system MFT records 0..15 */
     uint8_t *mft_sys = (uint8_t *)malloc(16U * NTFS_MAX_MFT_RECORD_SIZE);
     if (!mft_sys) {
         return -1;
@@ -2593,7 +2651,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
         fmt_mft_init(r, 0, 1, NTFS_MFT_FLAG_IN_USE);
         fmt_mft_add_stdinfo_and_fn(r, "$MFT", sys_flags);
         fmt_mft_add_nonresident(r, NTFS_ATTR_DATA, mft_lcn, mft_clusters, mft_clusters * bpc);
-        uint8_t mft_bm[8] = { 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; /* Records 0..15 in use */
+        uint8_t mft_bm[8] = { 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }; /* Mark records 0..15 used */
         fmt_mft_add_resident(r, NTFS_ATTR_BITMAP, NULL, mft_bm, sizeof(mft_bm), 0);
         if (fmt_mft_finish(r) != 0) { free(mft_sys); return -1; }
     }
@@ -2616,7 +2674,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
         if (fmt_mft_finish(r) != 0) { free(mft_sys); return -1; }
     }
 
-    /* Record 3: $Volume (stores NTFS Volume Label = hardware tag VHD001 / HD001 / SD001!) */
+    /* Record 3: $Volume label */
     {
         uint8_t *r = mft_sys + 3U * NTFS_MAX_MFT_RECORD_SIZE;
         fmt_mft_init(r, 3, 3, NTFS_MFT_FLAG_IN_USE);
@@ -2640,7 +2698,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
         if (fmt_mft_finish(r) != 0) { free(mft_sys); return -1; }
     }
 
-    /* Record 5: . (Root Directory with $I30 Small Index) */
+    /* Record 5: root directory */
     {
         uint8_t *r = mft_sys + 5U * NTFS_MAX_MFT_RECORD_SIZE;
         fmt_mft_init(r, 5, 5, NTFS_MFT_FLAG_IN_USE | NTFS_MFT_FLAG_IS_DIRECTORY);
@@ -2703,7 +2761,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
         if (fmt_mft_finish(r) != 0) { free(mft_sys); return -1; }
     }
 
-    /* Records 12..15: Reserved NTFS system records */
+    /* Records 12..15: reserved system records */
     for (uint32_t idx = 12U; idx < 16U; idx++) {
         uint8_t *r = mft_sys + idx * NTFS_MAX_MFT_RECORD_SIZE;
         fmt_mft_init(r, idx, (uint16_t)idx, NTFS_MFT_FLAG_IN_USE);
@@ -2715,7 +2773,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
         if (fmt_mft_finish(r) != 0) { free(mft_sys); return -1; }
     }
 
-    /* Write Records 0..15 to $MFT (LCN 4, 32 sectors) and Records 0..3 to $MFTMirr (LCN 1, 8 sectors) */
+    /* Write $MFT and $MFTMirr records */
     if (ata_write_sectors_slot(slot, mft_lcn * spc, 32U, mft_sys) != 0 ||
         ata_write_sectors_slot(slot, mirr_lcn * spc, 8U, mft_sys) != 0) {
         free(mft_sys);
@@ -2723,7 +2781,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
     }
     free(mft_sys);
 
-    /* Zero remaining preallocated $MFT slots (Records 16..63 = 48 KiB = 96 sectors) & $LogFile (16 sectors) */
+    /* Zero remaining $MFT and $LogFile */
     uint8_t *zero_blk = (uint8_t *)malloc(49152U);
     if (!zero_blk) {
         return -1;
@@ -2735,7 +2793,7 @@ int ntfs_format_slot(int slot, const char *volume_label) {
         return -1;
     }
 
-    /* 4. Construct and write NTFS Volume Boot Record (VBR) at LBA 0 + Backup VBR at end of disk */
+    /* Build primary and backup VBR */
     struct ntfs_vbr *vbr = (struct ntfs_vbr *)zero_blk;
     memset(vbr, 0, ATA_SECTOR_SIZE);
     vbr->jump_boot[0]             = 0xEB;
@@ -2753,12 +2811,12 @@ int ntfs_format_slot(int slot, const char *volume_label) {
     vbr->total_sectors            = vol_sectors;
     vbr->mft_lcn                  = mft_lcn;
     vbr->mft_mirr_lcn             = mirr_lcn;
-    vbr->clusters_per_mft_record  = -10; /* 2^10 = 1024 bytes */
-    vbr->clusters_per_index_block = 1;   /* 1 cluster = 4096 bytes */
+    vbr->clusters_per_mft_record  = -10; /* 1024-byte MFT records */
+    vbr->clusters_per_index_block = 1;   /* 4096-byte index blocks */
     vbr->volume_serial_number     = uuid;
     vbr->boot_signature           = NTFS_BOOT_SIGNATURE;
 
-    /* Write LCN 0 (VBR in sector 0 + 7 zeroed boot sectors) and backup VBR at last sector */
+    /* Write primary and backup VBR */
     if (ata_write_sectors_slot(slot, 0ULL, spc, zero_blk) != 0 ||
         ata_write_sectors_slot(slot, drv->total_sectors - 1ULL, 1U, zero_blk) != 0) {
         free(zero_blk);
@@ -2790,7 +2848,7 @@ static void ntfs_generate_default_fstab(char *out, size_t max_len) {
     strncat(out, "   0      1\n", max_len - strlen(out) - 1);
 }
 
-/* Parse drive tag of the form VHD001..VHD999, HD001..HD999, or SD001..SD999 */
+/* Parse persistent media drive tag */
 static int ntfs_parse_drive_tag(const char *str, uint8_t *out_media_type, int *out_index) {
     if (!str) {
         return 0;
@@ -2841,7 +2899,7 @@ int ntfs_probe_slot(int slot, struct ntfs_probe_info *out) {
         return -1;
     }
 
-    /* Save any currently mounted slot so probing is non-destructive */
+    /* Preserve active volume while probing */
     int prev_mounted = g_vol.mounted;
     int prev_slot    = prev_mounted ? g_vol.slot : ata_get_active_slot();
 
@@ -2879,7 +2937,7 @@ int ntfs_probe_slot(int slot, struct ntfs_probe_info *out) {
     return 0;
 }
 
-/* Linux-style blkid + /etc/fstab persistent disk selection & first-boot auto-formatter */
+/* Probe, tag, and automount NTFS */
 int ntfs_automount(void) {
     struct ntfs_probe_info probes[ATA_MAX_DRIVES];
     memset(probes, 0, sizeof(probes));
@@ -2896,9 +2954,7 @@ int ntfs_automount(void) {
         return -1;
     }
 
-    /* Step 1: Reconcile persistent tags (VHD001..999, HD001..999, SD001..999).
-     * Drives that already carry a valid tag in NTFS $Volume retain their exact tag;
-     * untagged drives get the lowest free 001..999 number for their hardware media type. */
+    /* Assign persistent tags per media */
     uint8_t has_saved_tag[ATA_MAX_DRIVES] = { 0, 0, 0, 0 };
     uint8_t claimed_mtype[ATA_MAX_DRIVES] = { 0, 0, 0, 0 };
     int     claimed_index[ATA_MAX_DRIVES] = { 0, 0, 0, 0 };
@@ -2942,7 +2998,7 @@ int ntfs_automount(void) {
         claimed_index[s] = chosen_idx;
     }
 
-    /* Step 2 (Subsequent Boots): Prefer the drive carrying a matching persistent fstab UUID */
+    /* Mount drive with persistent fstab */
     int target_slot = -1;
     for (int s = 0; s < ATA_MAX_DRIVES; s++) {
         if (probes[s].valid_ntfs && probes[s].has_persistent_fstab) {
@@ -2971,7 +3027,7 @@ int ntfs_automount(void) {
         return ntfs_init_slot(target_slot, 0);
     }
 
-    /* Step 3 (First Boot with pre-existing NTFS disk): Adopt & bind it in fstab */
+    /* Adopt existing formatted NTFS drive */
     for (int s = 0; s < ATA_MAX_DRIVES; s++) {
         if (probes[s].valid_ntfs) {
             target_slot = s;
@@ -2993,7 +3049,7 @@ int ntfs_automount(void) {
         return 0;
     }
 
-    /* Step 4 (First Boot with NO formatted NTFS disk): Find formattable drive & format in NTFS 3.1 */
+    /* Format first eligible blank drive */
     int fmt_slot = -1;
     for (int s = 0; s < ATA_MAX_DRIVES; s++) {
         const struct ata_drive_info *drv = ata_get_drive_by_slot(s);
@@ -3045,9 +3101,7 @@ int ntfs_automount(void) {
     return 0;
 }
 
-/* ============================================================================
- * 5. Diagnostics & Console Output (ntfsinfo / blkid / ntfsls)
- * ============================================================================ */
+/* Console diagnostic printers */
 
 static void ntfs_print_padded(const char *s, int width) {
     int len = (int)strlen(s);

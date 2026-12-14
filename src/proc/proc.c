@@ -5,6 +5,7 @@
 static struct process procs[MAX_PROCS];
 static int next_pid = 2;
 
+/* Print right-padded column string */
 static void print_pad(const char *s, int width) {
     int len = (int)strlen(s);
     vga_puts(s);
@@ -14,6 +15,7 @@ static void print_pad(const char *s, int width) {
     }
 }
 
+/* Initialize default kernel/shell processes */
 void proc_init(void) {
     memset(procs, 0, sizeof(procs));
 
@@ -36,7 +38,12 @@ void proc_init(void) {
     procs[1].used = 1;
 }
 
+/* Start or resume named process */
 int proc_start(const char *name) {
+    if (!name || name[0] == '\0') {
+        return -1;
+    }
+
     for (size_t i = 0; i < MAX_PROCS; i++) {
         if (procs[i].used && strcmp(procs[i].name, name) == 0) {
             if (procs[i].state == PROC_RUNNING) {
@@ -44,13 +51,12 @@ int proc_start(const char *name) {
                 vga_puts(name);
                 vga_puts("' is already running\n");
                 return 0;
-            } else {
-                procs[i].state = PROC_RUNNING;
-                vga_puts("[service.prf] started process '");
-                vga_puts(name);
-                vga_puts("'\n");
-                return 0;
             }
+            procs[i].state = PROC_RUNNING;
+            vga_puts("[service.prf] started process '");
+            vga_puts(name);
+            vga_puts("'\n");
+            return 0;
         }
     }
 
@@ -69,7 +75,7 @@ int proc_start(const char *name) {
             procs[i].comment[PROC_COMMENT_MAX - 1] = '\0';
 
             char num_buf[16];
-            char hex_buf[16];
+            char hex_buf[17];
             vga_puts("[service.prf] started process '");
             vga_puts(name);
             vga_puts("' (PID ");
@@ -90,7 +96,11 @@ int proc_start(const char *name) {
     return -1;
 }
 
+/* Stop running non-system process */
 int proc_kill(const char *name) {
+    if (!name || name[0] == '\0') {
+        return -1;
+    }
     if (strcmp(name, "system") == 0) {
         vga_puts("error: cannot kill system process\n");
         return -1;
@@ -116,7 +126,11 @@ int proc_kill(const char *name) {
     return -1;
 }
 
+/* Update comment on process slot */
 int proc_set_comment(const char *name, const char *comment) {
+    if (!name || !comment) {
+        return -1;
+    }
     for (size_t i = 0; i < MAX_PROCS; i++) {
         if (procs[i].used && strcmp(procs[i].name, name) == 0) {
             strncpy(procs[i].comment, comment, PROC_COMMENT_MAX - 1);
@@ -136,11 +150,15 @@ int proc_set_comment(const char *name, const char *comment) {
     return -1;
 }
 
+/* Display single process status details */
 void proc_status(const char *name) {
+    if (!name) {
+        return;
+    }
     for (size_t i = 0; i < MAX_PROCS; i++) {
         if (procs[i].used && strcmp(procs[i].name, name) == 0) {
             char num_buf[16];
-            char hex_buf[16];
+            char hex_buf[17];
 
             vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
             vga_puts("Process Status: ");
@@ -186,16 +204,17 @@ void proc_status(const char *name) {
     vga_putchar('\n');
 }
 
+/* Display table of all processes */
 void proc_status_all(void) {
     char num_buf[16];
-    char hex_buf[16];
+    char hex_buf[17];
     char mem_kib_str[24];
     char mem_hex_str[24];
 
     vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
     vga_puts("PID  Name            Running state  Mem (KiB)  Mem (Hex)   Comment\n");
     vga_set_color(VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
-    vga_puts("--------------------------------------------------------------------------------\n");
+    vga_puts("-------------------------------------------------------------------------------\n");
     vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
 
     for (size_t i = 0; i < MAX_PROCS; i++) {
@@ -229,6 +248,7 @@ void proc_status_all(void) {
     }
 }
 
+/* Sum KiB of running processes */
 size_t proc_total_mem_kib(void) {
     size_t total = 0;
     for (size_t i = 0; i < MAX_PROCS; i++) {
@@ -239,6 +259,7 @@ size_t proc_total_mem_kib(void) {
     return total;
 }
 
+/* Count active running processes */
 size_t proc_active_count(void) {
     size_t count = 0;
     for (size_t i = 0; i < MAX_PROCS; i++) {

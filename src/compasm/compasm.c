@@ -8,11 +8,7 @@
 #include "string.h"
 #include "types.h"
 
-/* ============================================================================
- * compasm: Automatic Optimizing x86_64 Assembler, Object Linker & Runner
- * Pipeline: .asm -> Parse/IR -> Peephole & Branch Opt -> In-Mem .o (DASO)
- *           -> PIC Relocating Link -> Executable (DASX) -> Optional Run
- * ============================================================================ */
+/* Optimizing x86_64 assembler and linker */
 
 #define MAX_INSNS   320
 #define MAX_SYMS    128
@@ -33,9 +29,9 @@ enum sym_kind {
 
 struct asm_sym {
     char name[MAX_NAME];
-    int kind;       /* SYM_LABEL or SYM_EQU */
-    int section;    /* SEC_TEXT or SEC_DATA */
-    int64_t value;  /* byte offset or equ constant */
+    int kind;       /* Label or constant */
+    int section;    /* Text or data section */
+    int64_t value;  /* Offset or constant value */
     int defined;
     int is_global;
     int line;
@@ -51,18 +47,18 @@ enum op_kind {
 
 struct asm_operand {
     int kind;
-    int reg;        /* 0..15 */
-    int reg_size;   /* 1, 2, 4, 8 */
-    int is_high8;   /* 1 for ah, ch, dh, bh */
-    int mem_size;   /* 0=unspecified, 1, 2, 4, 8 */
+    int reg;        /* Register index 0..15 */
+    int reg_size;   /* Register byte width */
+    int is_high8;   /* High 8-bit register flag */
+    int mem_size;   /* Memory operand byte width */
     int has_base;
     int base_reg;
     int has_index;
     int index_reg;
-    int scale;      /* 1, 2, 4, 8 */
+    int scale;      /* Index scale factor */
     int is_rip_rel;
-    int64_t imm;    /* immediate or memory displacement */
-    int sym_idx;    /* -1 if none */
+    int64_t imm;    /* Immediate or displacement */
+    int sym_idx;    /* Symbol index or -1 */
 };
 
 enum insn_op {
@@ -84,15 +80,15 @@ enum insn_op {
 
 struct asm_insn {
     int op;
-    int cc;             /* condition code 0..15 for OPK_JCC */
+    int cc;             /* Jcc condition code */
     int line;           /* 1-based source line */
-    int sym_idx;        /* for OPK_LABEL */
+    int sym_idx;        /* Label symbol index */
     int op_count;
     struct asm_operand ops[3];
-    uint32_t offset;    /* byte offset in .text */
-    uint8_t size;       /* encoded byte size */
-    uint8_t is_short;   /* 1 = rel8 branch */
-    uint8_t deleted;    /* 1 = eliminated by optimizer */
+    uint32_t offset;    /* Byte offset in .text */
+    uint8_t size;       /* Encoded instruction bytes */
+    uint8_t is_short;   /* Short rel8 branch flag */
+    uint8_t deleted;    /* Removed by optimizer */
 };
 
 enum reloc_kind {
@@ -102,8 +98,8 @@ enum reloc_kind {
 };
 
 struct asm_reloc {
-    uint32_t offset;    /* patch offset inside .text */
-    uint32_t next_ip;   /* instruction end offset inside .text */
+    uint32_t offset;    /* Patch offset in .text */
+    uint32_t next_ip;   /* Next instruction offset */
     int sym_idx;
     int kind;
     int64_t addend;
@@ -151,9 +147,7 @@ struct compasm_ctx {
 
 static struct compasm_diag_report g_last_diag;
 
-/* ============================================================================
- * Helpers
- * ============================================================================ */
+/* Low-level utility helpers */
 
 static void sound_err_beep(void) {
     uint32_t div = 1193180 / 3000;
@@ -216,7 +210,7 @@ static void add_error(struct compasm_ctx *ctx, int line, const char *msg) {
     if (ctx->diag.error_count >= COMPASM_MAX_ERRORS) {
         return;
     }
-    /* Avoid duplicate errors on the exact same line */
+    /* Deduplicate errors per line */
     if (ctx->diag.error_count > 0 &&
         ctx->diag.errors[ctx->diag.error_count - 1].line == line) {
         return;
@@ -266,9 +260,7 @@ static int get_or_add_sym(struct compasm_ctx *ctx, const char *name, int line) {
     return idx;
 }
 
-/* ============================================================================
- * Register & Mnemonic Tables
- * ============================================================================ */
+/* Register and mnemonic tables */
 
 struct reg_desc {
     const char *name;
@@ -337,7 +329,7 @@ static const struct mnem_desc g_mnems[] = {
     {"clc", OPK_CLC, 0}, {"stc", OPK_STC, 0}, {"cld", OPK_CLD, 0}, {"std", OPK_STD, 0},
     {"pause", OPK_PAUSE, 0},
 
-    /* Conditional jumps (cc = 0x0 .. 0xF) */
+    /* Conditional jump mnemonics */
     {"jo",   OPK_JCC, 0x0}, {"jno",  OPK_JCC, 0x1},
     {"jb",   OPK_JCC, 0x2}, {"jc",   OPK_JCC, 0x2}, {"jnae", OPK_JCC, 0x2},
     {"jae",  OPK_JCC, 0x3}, {"jnb",  OPK_JCC, 0x3}, {"jnc",  OPK_JCC, 0x3},
@@ -366,9 +358,7 @@ static int lookup_mnem(const char *name, int *op, int *cc) {
     return 0;
 }
 
-/* ============================================================================
- * Expression Parser (constant folding + symbol resolution)
- * ============================================================================ */
+/* Constant and symbol expression parser */
 
 struct expr_state {
     struct compasm_ctx *ctx;
@@ -415,7 +405,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
         }
         return v;
     }
-    /* Character literal 'A' or '\n' */
+    /* Character literal */
     if (*es->p == '\'') {
         es->p++;
         int64_t ch = 0;
@@ -442,7 +432,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
         es->p++;
         return ch;
     }
-    /* Current section offset '$' */
+    /* Current section offset */
     if (*es->p == '$' && !is_hex_c(es->p[1])) {
         es->p++;
         if (es->ctx->cur_section == SEC_DATA) {
@@ -450,7 +440,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
         }
         return (int64_t)es->ctx->text_len;
     }
-    /* Numeric literal: 0x..., 0b..., 123h, decimal */
+    /* Parse numeric literal */
     if (is_digit_c(*es->p)) {
         if (es->p[0] == '0' && (es->p[1] == 'x' || es->p[1] == 'X')) {
             es->p += 2;
@@ -485,7 +475,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
             }
             return (int64_t)v;
         }
-        /* Check trailing 'h'/'H' hex suffix (e.g. 80h, 0FFh) */
+        /* Parse trailing 'h' hex literal */
         const char *scan = es->p;
         while (is_hex_c(*scan)) scan++;
         if ((*scan == 'h' || *scan == 'H') && !is_ident_char(scan[1])) {
@@ -497,7 +487,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
                 else if (c >= 'a' && c <= 'f') v |= (uint64_t)(c - 'a' + 10);
                 else v |= (uint64_t)(c - 'A' + 10);
             }
-            es->p++; /* skip 'h' */
+            es->p++; /* Skip hex suffix */
             return (int64_t)v;
         }
         uint64_t v = 0;
@@ -506,7 +496,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
         }
         return (int64_t)v;
     }
-    /* Identifier: equ constant or label symbol */
+    /* Resolve identifier or symbol */
     if (is_ident_start(*es->p)) {
         char name[MAX_NAME];
         size_t n = 0;
@@ -519,7 +509,7 @@ static int64_t expr_parse_atom(struct expr_state *es) {
         if (idx >= 0 && ctx_sym_is_const(&es->ctx->syms[idx])) {
             return es->ctx->syms[idx].value;
         }
-        /* Allow $ - data_label when data_label is already defined in .data */
+        /* Resolve defined .data label offset */
         if (idx >= 0 && es->ctx->syms[idx].defined &&
             es->ctx->syms[idx].section == SEC_DATA &&
             es->ctx->cur_section == SEC_DATA) {
@@ -556,6 +546,11 @@ static int64_t expr_parse_mul(struct expr_state *es) {
                     add_error(es->ctx, es->line, "division by zero in constant expression");
                     break;
                 }
+                if (v == (-9223372036854775807LL - 1LL) && rhs == -1) {
+                    es->err = 1;
+                    add_error(es->ctx, es->line, "signed division overflow in expression");
+                    break;
+                }
                 v /= rhs;
             }
         } else {
@@ -583,9 +578,7 @@ static int64_t expr_parse_add(struct expr_state *es) {
     return v;
 }
 
-/* ============================================================================
- * Operand Parser
- * ============================================================================ */
+/* Operand parser */
 
 static const char *skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t') p++;
@@ -621,7 +614,7 @@ static int parse_mem_operand(struct compasm_ctx *ctx, const char *inner, int lin
         return -1;
     }
 
-    /* Check optional 'rel' keyword: [rel sym + disp] */
+    /* Parse optional rel prefix */
     const char *save = p;
     char w[MAX_NAME];
     if (read_word(&p, w, sizeof(w)) && strcasecmp_local(w, "rel") == 0) {
@@ -649,7 +642,7 @@ static int parse_mem_operand(struct compasm_ctx *ctx, const char *inner, int lin
         }
         terms++;
 
-        /* Try register */
+        /* Match 64-bit address register */
         const char *tp = p;
         if (read_word(&tp, w, sizeof(w))) {
             int rid = 0, rsz = 0, rh8 = 0;
@@ -690,7 +683,7 @@ static int parse_mem_operand(struct compasm_ctx *ctx, const char *inner, int lin
                         out->base_reg = rid;
                     } else if (!out->has_index) {
                         if (rid == 4) {
-                            /* Swap so rsp stays base */
+                            /* Keep rsp as base register */
                             out->has_index = 1;
                             out->index_reg = out->base_reg;
                             out->scale = 1;
@@ -709,7 +702,7 @@ static int parse_mem_operand(struct compasm_ctx *ctx, const char *inner, int lin
             }
         }
 
-        /* Otherwise parse constant / symbol term */
+        /* Parse displacement or symbol */
         struct expr_state es;
         es.ctx = ctx;
         es.p = p;
@@ -754,7 +747,7 @@ static int parse_operand(struct compasm_ctx *ctx, const char *str, int line,
         return -1;
     }
 
-    /* Check optional size specifier (byte/word/dword/qword [ptr]) */
+    /* Parse optional memory size keyword */
     int mem_size = 0;
     const char *save = p;
     char w[MAX_NAME];
@@ -781,7 +774,7 @@ static int parse_operand(struct compasm_ctx *ctx, const char *str, int line,
         }
     }
 
-    /* Memory operand [...] */
+    /* Parse bracketed memory operand */
     if (*p == '[') {
         const char *end = strchr(p + 1, ']');
         if (!end) {
@@ -801,7 +794,7 @@ static int parse_operand(struct compasm_ctx *ctx, const char *str, int line,
         return parse_mem_operand(ctx, inner, line, mem_size, out);
     }
 
-    /* Pure register? */
+    /* Match standalone register */
     const char *tp = p;
     if (read_word(&tp, w, sizeof(w))) {
         const char *after = skip_ws(tp);
@@ -817,7 +810,7 @@ static int parse_operand(struct compasm_ctx *ctx, const char *str, int line,
         }
     }
 
-    /* Constant expression or symbol */
+    /* Parse constant or symbol */
     struct expr_state es;
     es.ctx = ctx;
     es.p = p;
@@ -844,9 +837,7 @@ static int parse_operand(struct compasm_ctx *ctx, const char *str, int line,
     return 0;
 }
 
-/* ============================================================================
- * Data Directive Emitter (db, dw, dd, dq, resb, times)
- * ============================================================================ */
+/* Data directive emitter */
 
 static int emit_data_byte(struct compasm_ctx *ctx, uint8_t b, int line) {
     if (ctx->data_len >= MAX_DATA) {
@@ -886,7 +877,7 @@ static int parse_data_list(struct compasm_ctx *ctx, const char *p, int elem_size
             }
             p++;
         } else {
-            /* Split up to next comma */
+            /* Extract next comma item */
             const char *start = p;
             int in_q = 0;
             while (*p && (*p != ',' || in_q)) {
@@ -933,15 +924,17 @@ static int parse_data_list(struct compasm_ctx *ctx, const char *p, int elem_size
     return 0;
 }
 
-/* ============================================================================
- * Source Line Parser -> Structured IR
- * ============================================================================ */
+/* Source line parser */
 
 static void strip_comment(char *line) {
     int in_sq = 0;
     int in_dq = 0;
     for (size_t i = 0; line[i] != '\0'; i++) {
         char c = line[i];
+        if ((in_sq || in_dq) && c == '\\' && line[i + 1] != '\0') {
+            i++;
+            continue;
+        }
         if (c == '\'' && !in_dq) {
             in_sq = !in_sq;
         } else if (c == '"' && !in_sq) {
@@ -1010,14 +1003,16 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
     const char *p = skip_ws(raw_line);
     if (*p == '\0') return;
 
-    /* Ignore NASM bracket directives like [bits 64] */
+    int restore_sec = -1;
+
+    /* Ignore NASM bits bracket directive */
     if (*p == '[') {
         if (strstr(p, "bits") || strstr(p, "BITS")) {
             return;
         }
     }
 
-    /* Handle %define NAME VALUE */
+    /* Handle %define constant */
     if (strncmp(p, "%define", 7) == 0 && (p[7] == ' ' || p[7] == '\t')) {
         p = skip_ws(p + 7);
         char name[MAX_NAME];
@@ -1040,17 +1035,31 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
         return;
     }
 
-    /* Check for label with ':' (e.g. _start: or msg: db "hi") */
+    /* Parse optional label prefix */
     const char *scan = p;
     char first_word[MAX_NAME];
     if (read_word(&scan, first_word, sizeof(first_word))) {
         const char *after_w = skip_ws(scan);
         if (*after_w == ':') {
-            if (define_label(ctx, first_word, line_no) < 0) return;
-            p = skip_ws(after_w + 1);
-            if (*p == '\0') return;
+            const char *after_col = skip_ws(after_w + 1);
+            const char *peek = after_col;
+            char next_w[MAX_NAME];
+            if (read_word(&peek, next_w, sizeof(next_w)) &&
+                is_data_kw(next_w) && strcasecmp_local(next_w, "equ") != 0) {
+                restore_sec = ctx->cur_section;
+                ctx->cur_section = SEC_DATA;
+            }
+            if (define_label(ctx, first_word, line_no) < 0) {
+                if (restore_sec >= 0) ctx->cur_section = restore_sec;
+                return;
+            }
+            p = after_col;
+            if (*p == '\0') {
+                if (restore_sec >= 0) ctx->cur_section = restore_sec;
+                return;
+            }
         } else {
-            /* Check for NASM label without colon before equ/db/dw/dd/dq/resb/times */
+            /* Parse colonless NASM data label */
             const char *scan2 = after_w;
             char second_word[MAX_NAME];
             if (read_word(&scan2, second_word, sizeof(second_word)) && is_data_kw(second_word)) {
@@ -1069,18 +1078,14 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
                     }
                     return;
                 }
-                /* Data label like: msg db "Hello", 0 */
-                int prev_sec = ctx->cur_section;
+                /* Switch temporarily for inline data */
+                restore_sec = ctx->cur_section;
                 ctx->cur_section = SEC_DATA;
                 if (define_label(ctx, first_word, line_no) < 0) {
-                    ctx->cur_section = prev_sec;
+                    ctx->cur_section = restore_sec;
                     return;
                 }
                 p = after_w;
-                /* Keep cur_section = SEC_DATA for this data directive, then restore if needed */
-                if (prev_sec != SEC_DATA) {
-                    /* Allow inline data directive cleanly */
-                }
             }
         }
     }
@@ -1088,12 +1093,13 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
     /* Read directive or mnemonic */
     char kw[MAX_NAME];
     if (!read_word(&p, kw, sizeof(kw))) {
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
         add_error(ctx, line_no, "invalid syntax");
         return;
     }
     p = skip_ws(p);
 
-    /* Section & meta directives */
+    /* Section and meta directives */
     if (strcasecmp_local(kw, "section") == 0 || strcasecmp_local(kw, "segment") == 0) {
         char sec[MAX_NAME];
         if (!read_word(&p, sec, sizeof(sec))) {
@@ -1142,21 +1148,39 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
         return;
     }
 
-    /* Data directives */
-    if (strcasecmp_local(kw, "db") == 0) { parse_data_list(ctx, p, 1, line_no); return; }
-    if (strcasecmp_local(kw, "dw") == 0) { parse_data_list(ctx, p, 2, line_no); return; }
-    if (strcasecmp_local(kw, "dd") == 0) { parse_data_list(ctx, p, 4, line_no); return; }
-    if (strcasecmp_local(kw, "dq") == 0) { parse_data_list(ctx, p, 8, line_no); return; }
+    /* Emit data directives */
+    if (strcasecmp_local(kw, "db") == 0) {
+        parse_data_list(ctx, p, 1, line_no);
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
+        return;
+    }
+    if (strcasecmp_local(kw, "dw") == 0) {
+        parse_data_list(ctx, p, 2, line_no);
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
+        return;
+    }
+    if (strcasecmp_local(kw, "dd") == 0) {
+        parse_data_list(ctx, p, 4, line_no);
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
+        return;
+    }
+    if (strcasecmp_local(kw, "dq") == 0) {
+        parse_data_list(ctx, p, 8, line_no);
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
+        return;
+    }
     if (strcasecmp_local(kw, "resb") == 0) {
         struct expr_state es = { ctx, p, line_no, 0, 0, -1 };
         int64_t n = expr_parse_add(&es);
         if (es.err || es.has_sym || n < 0 || n > MAX_DATA) {
             if (!es.err) add_error(ctx, line_no, "invalid byte count in resb");
+            if (restore_sec >= 0) ctx->cur_section = restore_sec;
             return;
         }
         for (int64_t i = 0; i < n; i++) {
-            if (emit_data_byte(ctx, 0, line_no) != 0) return;
+            if (emit_data_byte(ctx, 0, line_no) != 0) break;
         }
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
         return;
     }
     if (strcasecmp_local(kw, "times") == 0) {
@@ -1164,27 +1188,33 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
         int64_t n = expr_parse_add(&es);
         if (es.err || es.has_sym || n < 0 || n > MAX_DATA) {
             if (!es.err) add_error(ctx, line_no, "invalid repeat count in times");
+            if (restore_sec >= 0) ctx->cur_section = restore_sec;
             return;
         }
         const char *rest = skip_ws(es.p);
         char dkw[MAX_NAME];
         if (!read_word(&rest, dkw, sizeof(dkw)) || strcasecmp_local(dkw, "db") != 0) {
             add_error(ctx, line_no, "times currently supports 'times N db <val>'");
+            if (restore_sec >= 0) ctx->cur_section = restore_sec;
             return;
         }
         struct expr_state ves = { ctx, skip_ws(rest), line_no, 0, 0, -1 };
         int64_t v = expr_parse_add(&ves);
         if (ves.err || ves.has_sym) {
             if (!ves.err) add_error(ctx, line_no, "times db requires constant byte");
+            if (restore_sec >= 0) ctx->cur_section = restore_sec;
             return;
         }
         for (int64_t i = 0; i < n; i++) {
-            if (emit_data_byte(ctx, (uint8_t)(v & 0xFF), line_no) != 0) return;
+            if (emit_data_byte(ctx, (uint8_t)(v & 0xFF), line_no) != 0) break;
         }
+        if (restore_sec >= 0) ctx->cur_section = restore_sec;
         return;
     }
 
-    /* Instruction mnemonic */
+    if (restore_sec >= 0) ctx->cur_section = restore_sec;
+
+    /* Lookup instruction mnemonic */
     int op = OPK_NONE, cc = 0;
     if (!lookup_mnem(kw, &op, &cc)) {
         add_error2(ctx, line_no, "unknown instruction", kw);
@@ -1192,7 +1222,7 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
     }
 
     if (ctx->cur_section != SEC_TEXT) {
-        /* Be helpful: auto-switch to .text or warn if instructions placed in .data */
+        /* Switch automatically to .text */
         ctx->cur_section = SEC_TEXT;
     }
 
@@ -1207,7 +1237,7 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
     in->cc = cc;
     in->line = line_no;
 
-    /* Parse up to 3 comma-separated operands */
+    /* Parse comma-separated operands */
     if (*p != '\0') {
         while (*p) {
             if (in->op_count >= 3) {
@@ -1217,6 +1247,10 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
             const char *start = p;
             int depth = 0, in_q = 0;
             while (*p && (*p != ',' || depth > 0 || in_q)) {
+                if (in_q && *p == '\\' && p[1] != '\0') {
+                    p += 2;
+                    continue;
+                }
                 if (*p == '\'' || *p == '"') in_q = !in_q;
                 else if (!in_q && (*p == '[' || *p == '(')) depth++;
                 else if (!in_q && (*p == ']' || *p == ')')) depth--;
@@ -1244,16 +1278,14 @@ static void parse_line(struct compasm_ctx *ctx, char *raw_line, int line_no) {
     }
 }
 
-/* ============================================================================
- * x86_64 Instruction Encoder (Validation + Exact Sizing + Emission)
- * ============================================================================ */
+/* x86_64 instruction encoder */
 
 static int fits_i8(int64_t v)  { return (v >= -128LL && v <= 127LL); }
 static int fits_i32(int64_t v) { return (v >= -2147483648LL && v <= 2147483647LL); }
 static int fits_u32(int64_t v) { return (v >= 0LL && v <= 0xFFFFFFFFLL); }
 
 struct emit_buf {
-    uint8_t *out;       /* NULL when measuring size only */
+    uint8_t *out;       /* NULL for size pass */
     uint32_t pos;
     uint32_t cap;
     int overflow;
@@ -1336,7 +1368,7 @@ static int emit_modrm_rm(struct compasm_ctx *ctx, struct emit_buf *eb, int line,
         return -1;
     }
 
-    /* RIP-relative [rel sym + disp] */
+    /* RIP-relative operand */
     if (rm->is_rip_rel) {
         eb_u8(eb, (uint8_t)(((reg_field & 7) << 3) | 5));
         if (out_rip_patch_off) *out_rip_patch_off = eb->pos;
@@ -1344,15 +1376,15 @@ static int emit_modrm_rm(struct compasm_ctx *ctx, struct emit_buf *eb, int line,
         return 0;
     }
 
-    /* Absolute disp32 [0xB8000] */
+    /* Absolute 32-bit address */
     if (!rm->has_base && !rm->has_index) {
         eb_u8(eb, (uint8_t)(((reg_field & 7) << 3) | 4));
-        eb_u8(eb, 0x25); /* SIB: scale=0, index=4(none), base=5(disp32) */
+        eb_u8(eb, 0x25); /* SIB for absolute disp32 */
         eb_u32(eb, (uint32_t)(int32_t)rm->imm);
         return 0;
     }
 
-    /* SIB with index */
+    /* SIB addressing with index */
     if (rm->has_index) {
         uint8_t sc = 0;
         if (rm->scale == 2) sc = 1;
@@ -1378,7 +1410,7 @@ static int emit_modrm_rm(struct compasm_ctx *ctx, struct emit_buf *eb, int line,
         return 0;
     }
 
-    /* Base only */
+    /* Base register only */
     int b7 = rm->base_reg & 7;
     uint8_t mod;
     if (rm->imm == 0 && b7 != 5) mod = 0;
@@ -1387,7 +1419,7 @@ static int emit_modrm_rm(struct compasm_ctx *ctx, struct emit_buf *eb, int line,
 
     eb_u8(eb, (uint8_t)((mod << 6) | ((reg_field & 7) << 3) | b7));
     if (b7 == 4) {
-        eb_u8(eb, 0x24); /* SIB for rsp/r12 */
+        eb_u8(eb, 0x24); /* SIB for rsp/r12 base */
     }
     if (mod == 1) eb_u8(eb, (uint8_t)(int8_t)rm->imm);
     else if (mod == 2) eb_u32(eb, (uint32_t)(int32_t)rm->imm);
@@ -1429,7 +1461,7 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
             if (in->op_count != 0) { add_error(ctx, line, "cpuid takes no operands"); return -1; }
             eb_u8(eb, 0x0F); eb_u8(eb, 0xA2); return 0;
         case OPK_SYSCALL:
-            /* In dismasmOS Ring 0, map syscall to our int 0x80 kernel ABI cleanly! */
+            /* Map syscall to int 0x80 */
             if (in->op_count != 0) { add_error(ctx, line, "syscall takes no operands"); return -1; }
             eb_u8(eb, 0xCD); eb_u8(eb, 0x80); return 0;
         case OPK_CBW:  eb_u8(eb, 0x66); eb_u8(eb, 0x98); return 0;
@@ -1457,7 +1489,7 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
             break;
     }
 
-    /* Branches: jmp, jcc, call, loop */
+    /* Branch and call instructions */
     if (in->op == OPK_JMP || in->op == OPK_JCC || in->op == OPK_CALL || in->op == OPK_LOOP) {
         if (in->op_count != 1) {
             add_error(ctx, line, "branch instruction requires exactly 1 target operand");
@@ -1522,7 +1554,7 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         return 0;
     }
 
-    /* push / pop */
+    /* Stack push and pop */
     if (in->op == OPK_PUSH || in->op == OPK_POP) {
         if (in->op_count != 1) {
             add_error(ctx, line, "push/pop requires 1 operand");
@@ -1565,7 +1597,7 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         return -1;
     }
 
-    /* Unary ALU: inc, dec, neg, not, mul, div, idiv, 1-op imul */
+    /* Unary arithmetic instructions */
     if (in->op == OPK_INC || in->op == OPK_DEC || in->op == OPK_NEG || in->op == OPK_NOT ||
         in->op == OPK_MUL || in->op == OPK_DIV || in->op == OPK_IDIV ||
         (in->op == OPK_IMUL && in->op_count == 1)) {
@@ -1601,7 +1633,7 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         return 0;
     }
 
-    /* 2-op / 3-op imul */
+    /* Multi-operand imul instruction */
     if (in->op == OPK_IMUL) {
         if (in->op_count < 2 || in->ops[0].kind != OP_REG) {
             add_error(ctx, line, "imul destination must be a register");
@@ -1613,8 +1645,12 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         if (sz == 2) eb_u8(eb, 0x66);
         int w = (sz == 8);
         if (in->op_count == 2 && in->ops[1].kind == OP_IMM) {
-            /* imul reg, imm -> imul reg, reg, imm */
+            /* Encode imul reg, imm */
             int64_t imm = in->ops[1].imm;
+            if (sz == 8 && !fits_i32(imm)) {
+                add_error(ctx, line, "imul immediate exceeds 32-bit range");
+                return -1;
+            }
             if (emit_rex_if_needed(ctx, eb, line, w, dst->reg, 0, dst->reg, 0, 0) != 0) return -1;
             if (fits_i8(imm)) {
                 eb_u8(eb, 0x6B);
@@ -1630,6 +1666,14 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         }
         if (in->op_count == 2 && (in->ops[1].kind == OP_REG || in->ops[1].kind == OP_MEM)) {
             struct asm_operand *src = &in->ops[1];
+            if (src->kind == OP_REG && src->reg_size != sz) {
+                add_error(ctx, line, "imul operand size mismatch");
+                return -1;
+            }
+            if (src->kind == OP_MEM && src->mem_size && src->mem_size != sz) {
+                add_error(ctx, line, "imul memory size mismatch");
+                return -1;
+            }
             if (emit_rex_if_needed(ctx, eb, line, w, dst->reg, rm_index_for_rex(src), rm_base_for_rex(src), 0, 0) != 0) return -1;
             eb_u8(eb, 0x0F); eb_u8(eb, 0xAF);
             if (emit_modrm_rm(ctx, eb, line, dst->reg, src, &rip_patch) != 0) return -1;
@@ -1641,6 +1685,18 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         if (in->op_count == 3 && (in->ops[1].kind == OP_REG || in->ops[1].kind == OP_MEM) && in->ops[2].kind == OP_IMM) {
             struct asm_operand *src = &in->ops[1];
             int64_t imm = in->ops[2].imm;
+            if (src->kind == OP_REG && src->reg_size != sz) {
+                add_error(ctx, line, "imul operand size mismatch");
+                return -1;
+            }
+            if (src->kind == OP_MEM && src->mem_size && src->mem_size != sz) {
+                add_error(ctx, line, "imul memory size mismatch");
+                return -1;
+            }
+            if (sz == 8 && !fits_i32(imm)) {
+                add_error(ctx, line, "imul immediate exceeds 32-bit range");
+                return -1;
+            }
             if (emit_rex_if_needed(ctx, eb, line, w, dst->reg, rm_index_for_rex(src), rm_base_for_rex(src), 0, 0) != 0) return -1;
             if (fits_i8(imm)) {
                 eb_u8(eb, 0x6B);
@@ -1661,7 +1717,7 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         return -1;
     }
 
-    /* Two-operand instructions from here */
+    /* Two-operand instructions */
     if (in->op_count != 2) {
         add_error(ctx, line, "instruction requires exactly 2 operands");
         return -1;
@@ -1669,10 +1725,14 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
     struct asm_operand *dst = &in->ops[0];
     struct asm_operand *src = &in->ops[1];
 
-    /* LEA */
+    /* Load effective address */
     if (in->op == OPK_LEA) {
         if (dst->kind != OP_REG || (src->kind != OP_MEM && src->kind != OP_SYM)) {
             add_error(ctx, line, "lea requires (reg, [mem])");
+            return -1;
+        }
+        if (dst->reg_size != 8 && dst->reg_size != 4) {
+            add_error(ctx, line, "lea requires 32-bit or 64-bit register");
             return -1;
         }
         struct asm_operand m = *src;
@@ -1693,9 +1753,9 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         return 0;
     }
 
-    /* MOV */
+    /* Move instruction */
     if (in->op == OPK_MOV) {
-        /* mov reg, sym -> PIC lea reg, [rip + sym] */
+        /* Encode PIC symbol address load */
         if (dst->kind == OP_REG && src->kind == OP_SYM) {
             if (dst->reg_size != 8) {
                 add_error(ctx, line, "loading symbol address requires 64-bit register");
@@ -1738,23 +1798,23 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
                 eb_u32(eb, (uint32_t)(imm & 0xFFFFFFFFULL));
                 return 0;
             }
-            /* sz == 8 */
+            /* 64-bit register immediate forms */
             if (ctx->opt_level >= 1 && fits_u32(imm)) {
-                /* mov r32, imm32 automatically zero-extends to 64-bit! Saves 4-5 bytes! */
+                /* Use zero-extending 32-bit mov */
                 if (emit_rex_if_needed(ctx, eb, line, 0, 0, 0, dst->reg, 0, 0) != 0) return -1;
                 eb_u8(eb, (uint8_t)(0xB8 + (dst->reg & 7)));
                 eb_u32(eb, (uint32_t)imm);
                 return 0;
             }
             if (ctx->opt_level >= 1 && fits_i32(imm)) {
-                /* REX.W C7 /0 imm32 (sign-extended): 7 bytes instead of 10! */
+                /* Use sign-extended 32-bit mov */
                 if (emit_rex_if_needed(ctx, eb, line, 1, 0, 0, dst->reg, 0, 0) != 0) return -1;
                 eb_u8(eb, 0xC7);
                 eb_u8(eb, (uint8_t)(0xC0 | (dst->reg & 7)));
                 eb_u32(eb, (uint32_t)(int32_t)imm);
                 return 0;
             }
-            /* Full 64-bit movabs (10 bytes) */
+            /* Emit 64-bit movabs immediate */
             if (emit_rex_if_needed(ctx, eb, line, 1, 0, 0, dst->reg, 0, 0) != 0) return -1;
             eb_u8(eb, (uint8_t)(0xB8 + (dst->reg & 7)));
             eb_u64(eb, (uint64_t)imm);
@@ -1811,9 +1871,13 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
             }
             return 0;
         }
-        /* mov mem, imm */
+        /* Store immediate to memory */
         if (dst->kind == OP_MEM && src->kind == OP_IMM) {
             int sz = dst->mem_size ? dst->mem_size : 8;
+            if (sz == 8 && !fits_i32(src->imm)) {
+                add_error(ctx, line, "mov mem immediate exceeds 32-bit range");
+                return -1;
+            }
             if (sz == 2) eb_u8(eb, 0x66);
             if (emit_rex_if_needed(ctx, eb, line, (sz == 8), 0,
                                    rm_index_for_rex(dst), rm_base_for_rex(dst), 0, 0) != 0) return -1;
@@ -1942,6 +2006,10 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         }
         if ((dst->kind == OP_REG || dst->kind == OP_MEM) && src->kind == OP_IMM) {
             int sz = (dst->kind == OP_REG) ? dst->reg_size : (dst->mem_size ? dst->mem_size : 8);
+            if (sz == 8 && !fits_i32(src->imm)) {
+                add_error(ctx, line, "test immediate exceeds 32-bit range");
+                return -1;
+            }
             if (sz == 2) eb_u8(eb, 0x66);
             if (emit_rex_if_needed(ctx, eb, line, (sz == 8), 0, rm_index_for_rex(dst), rm_base_for_rex(dst),
                                    needs_byte_rex(dst), dst->is_high8) != 0) return -1;
@@ -1959,10 +2027,10 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
         return -1;
     }
 
-    /* Core ALU group: add=0, or=1, adc=2, sbb=3, and=4, sub=5, xor=6, cmp=7 */
+    /* Core binary ALU group */
     if (in->op >= OPK_ADD && in->op <= OPK_CMP) {
         int ext = in->op - OPK_ADD;
-        /* r/m, reg */
+        /* ALU r/m, reg */
         if ((dst->kind == OP_REG || dst->kind == OP_MEM) && src->kind == OP_REG) {
             int sz = src->reg_size;
             if (dst->kind == OP_REG && dst->reg_size != sz) {
@@ -2017,22 +2085,22 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
                 }
                 eb_u8(eb, (uint8_t)(imm & 0xFF));
             } else if (fits_i8(imm) && ctx->opt_level >= 1) {
-                /* Compact sign-extended imm8 form (0x83 /ext ib): saves 3 bytes! */
+                /* Compact sign-extended imm8 form */
                 eb_u8(eb, 0x83);
                 if (emit_modrm_rm(ctx, eb, line, ext, dst, &rip_patch) != 0) return -1;
                 eb_u8(eb, (uint8_t)(int8_t)imm);
-            } else if (dst->kind == OP_REG && dst->reg == 0 && ctx->opt_level >= 1) {
-                /* Short accumulator form (05, 0D, 15, ...): saves 1 byte! */
-                eb_u8(eb, (uint8_t)((ext << 3) | 5));
-                if (sz == 2) eb_u16(eb, (uint16_t)imm);
-                else eb_u32(eb, (uint32_t)(int32_t)imm);
             } else {
                 if (!fits_i32(imm) && sz == 8) {
                     add_error(ctx, line, "immediate exceeds 32-bit range for ALU instruction");
                     return -1;
                 }
-                eb_u8(eb, 0x81);
-                if (emit_modrm_rm(ctx, eb, line, ext, dst, &rip_patch) != 0) return -1;
+                if (dst->kind == OP_REG && dst->reg == 0 && ctx->opt_level >= 1) {
+                    /* Short accumulator immediate form */
+                    eb_u8(eb, (uint8_t)((ext << 3) | 5));
+                } else {
+                    eb_u8(eb, 0x81);
+                    if (emit_modrm_rm(ctx, eb, line, ext, dst, &rip_patch) != 0) return -1;
+                }
                 if (sz == 2) eb_u16(eb, (uint16_t)imm);
                 else eb_u32(eb, (uint32_t)(int32_t)imm);
             }
@@ -2052,15 +2120,22 @@ static int encode_insn(struct compasm_ctx *ctx, struct asm_insn *in,
     return -1;
 }
 
-/* ============================================================================
- * Multi-Pass Peephole & Control-Flow Optimizer (-O2)
- * ============================================================================ */
+/* Peephole and control-flow optimizer */
 
 static int next_active_insn(struct compasm_ctx *ctx, int from) {
     for (int i = from + 1; i < ctx->insn_count; i++) {
         if (!ctx->insns[i].deleted) return i;
     }
     return -1;
+}
+
+static const struct asm_insn *next_exec_insn(struct compasm_ctx *ctx, int from) {
+    for (int i = from + 1; i < ctx->insn_count; i++) {
+        if (!ctx->insns[i].deleted && ctx->insns[i].op != OPK_LABEL) {
+            return &ctx->insns[i];
+        }
+    }
+    return NULL;
 }
 
 static int insn_reads_flags(const struct asm_insn *in) {
@@ -2092,8 +2167,9 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
 
             int nxt_i = next_active_insn(ctx, i);
             struct asm_insn *nxt = (nxt_i >= 0) ? &ctx->insns[nxt_i] : NULL;
+            const struct asm_insn *nxt_exec = next_exec_insn(ctx, i);
 
-            /* 1. Strip redundant NOPs in -O2 */
+            /* Remove redundant nop */
             if (in->op == OPK_NOP) {
                 wrk_opt(in->line, "strip-nop", "removed redundant nop");
                 in->deleted = 1;
@@ -2102,7 +2178,7 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 2. Redundant mov reg, reg (for 64/16/8-bit; 32-bit zero-extends so preserve) */
+            /* Remove redundant self-move */
             if (in->op == OPK_MOV && in->op_count == 2 &&
                 in->ops[0].kind == OP_REG && in->ops[1].kind == OP_REG &&
                 in->ops[0].reg == in->ops[1].reg &&
@@ -2116,22 +2192,22 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 3. Strength reduction: mov r64/r32, 0 -> xor r32, r32 (saves 3-8 bytes!) */
+            /* Shrink mov zero to xor */
             if (in->op == OPK_MOV && in->op_count == 2 &&
                 in->ops[0].kind == OP_REG && in->ops[1].kind == OP_IMM &&
                 in->ops[1].imm == 0 &&
                 (in->ops[0].reg_size == 8 || in->ops[0].reg_size == 4) &&
-                !insn_reads_flags(nxt)) {
+                !insn_reads_flags(nxt_exec)) {
                 wrk_opt(in->line, "zero-idiom", "mov r, 0 -> xor r32, r32");
                 in->op = OPK_XOR;
-                in->ops[0].reg_size = 4; /* xor r32, r32 zero-extends to 64-bit! */
+                in->ops[0].reg_size = 4; /* 32-bit xor zero-extends */
                 in->ops[1] = in->ops[0];
                 ctx->stats.opt_shrunk++;
                 changed = 1;
                 continue;
             }
 
-            /* 4. Strength reduction: cmp reg, 0 -> test reg, reg (100% flag-equivalent, shorter) */
+            /* Shrink cmp zero to test */
             if (in->op == OPK_CMP && in->op_count == 2 &&
                 in->ops[0].kind == OP_REG && in->ops[1].kind == OP_IMM &&
                 in->ops[1].imm == 0) {
@@ -2143,13 +2219,13 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 5. Identity ALU ops: add/sub/or/xor/shl/shr/sar reg, 0 -> remove (if flags unused) */
+            /* Remove identity zero ALU op */
             if ((in->op == OPK_ADD || in->op == OPK_SUB || in->op == OPK_OR ||
                  in->op == OPK_XOR || in->op == OPK_SHL || in->op == OPK_SHR ||
                  in->op == OPK_SAR) &&
                 in->op_count == 2 && in->ops[0].kind == OP_REG &&
                 in->ops[1].kind == OP_IMM && in->ops[1].imm == 0 &&
-                !insn_reads_flags(nxt)) {
+                !insn_reads_flags(nxt_exec)) {
                 wrk_opt(in->line, "alu-identity", "removed no-op ALU with imm 0");
                 in->deleted = 1;
                 ctx->stats.opt_removed++;
@@ -2157,10 +2233,10 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 6. Strength reduction: imul reg, 2^k -> shl reg, k (and imul reg, 1 -> remove) */
+            /* Strength-reduce imul by constant */
             if (in->op == OPK_IMUL && in->op_count == 2 &&
                 in->ops[0].kind == OP_REG && in->ops[1].kind == OP_IMM &&
-                !insn_reads_flags(nxt)) {
+                !insn_reads_flags(nxt_exec)) {
                 int sh = 0;
                 if (in->ops[1].imm == 1) {
                     wrk_opt(in->line, "imul-one", "removed identity imul r, 1");
@@ -2187,7 +2263,7 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 }
             }
 
-            /* 7. Redundant fallthrough jump: jmp L immediately followed by L: */
+            /* Remove fallthrough jump to label */
             if (in->op == OPK_JMP && in->op_count == 1 && in->ops[0].kind == OP_SYM &&
                 nxt && nxt->op == OPK_LABEL && nxt->sym_idx == in->ops[0].sym_idx) {
                 wrk_opt(in->line, "fallthrough-jmp", "removed redundant jmp to next label");
@@ -2197,7 +2273,7 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 8. Unreachable dead code after unconditional jmp/ret until next label */
+            /* Remove unreachable code after terminator */
             if ((in->op == OPK_JMP || in->op == OPK_RET) && nxt && nxt->op != OPK_LABEL) {
                 wrk_opt(nxt->line, "dead-code", "eliminated unreachable instruction");
                 nxt->deleted = 1;
@@ -2206,7 +2282,7 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 9. Stack pair peephole: push rA; pop rA -> remove; push rA; pop rB -> mov rB, rA */
+            /* Simplify adjacent push/pop pair */
             if (in->op == OPK_PUSH && nxt && nxt->op == OPK_POP &&
                 in->ops[0].kind == OP_REG && nxt->ops[0].kind == OP_REG &&
                 in->ops[0].reg_size == nxt->ops[0].reg_size) {
@@ -2230,7 +2306,7 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 }
             }
 
-            /* 10. Dead-store elimination: mov r, imm1; mov r, imm2 -> remove first */
+            /* Eliminate overwritten immediate load */
             if (in->op == OPK_MOV && nxt && nxt->op == OPK_MOV &&
                 in->ops[0].kind == OP_REG && nxt->ops[0].kind == OP_REG &&
                 in->ops[0].reg == nxt->ops[0].reg &&
@@ -2243,13 +2319,14 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
                 continue;
             }
 
-            /* 11. Consecutive constant folding: add/sub r, c1; add/sub r, c2 -> single op */
+            /* Fold consecutive add/sub immediates */
             if ((in->op == OPK_ADD || in->op == OPK_SUB) && nxt &&
                 (nxt->op == OPK_ADD || nxt->op == OPK_SUB) &&
                 in->ops[0].kind == OP_REG && nxt->ops[0].kind == OP_REG &&
                 in->ops[0].reg == nxt->ops[0].reg &&
                 in->ops[0].reg_size == nxt->ops[0].reg_size &&
-                in->ops[1].kind == OP_IMM && nxt->ops[1].kind == OP_IMM) {
+                in->ops[1].kind == OP_IMM && nxt->ops[1].kind == OP_IMM &&
+                !insn_reads_flags(next_exec_insn(ctx, nxt_i))) {
                 int64_t d1 = (in->op == OPK_ADD) ? in->ops[1].imm : -in->ops[1].imm;
                 int64_t d2 = (nxt->op == OPK_ADD) ? nxt->ops[1].imm : -nxt->ops[1].imm;
                 int64_t total = d1 + d2;
@@ -2272,9 +2349,7 @@ static void run_peephole_optimizer(struct compasm_ctx *ctx) {
     }
 }
 
-/* ============================================================================
- * Layout, Fixed-Point Branch Relaxation, Code Emission & Linking
- * ============================================================================ */
+/* Layout, relaxation, emission, and linking */
 
 static int compute_layout(struct compasm_ctx *ctx) {
     uint32_t off = 0;
@@ -2302,7 +2377,7 @@ static int compute_layout(struct compasm_ctx *ctx) {
 }
 
 static void relax_branches(struct compasm_ctx *ctx) {
-    /* Iteratively shrink jmp/jcc rel32 -> rel8 until fixed point */
+    /* Shrink eligible branches to rel8 */
     for (int iter = 0; iter < 16; iter++) {
         int shrunk = 0;
         for (int i = 0; i < ctx->insn_count; i++) {
@@ -2339,7 +2414,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
 
     uint64_t t0 = read_tsc64();
 
-    /* Pass 1: Line-by-line parse into IR & .data */
+    /* Pass 1: parse source lines */
     wrk_kv("PARSE", "lexing & building IR for", ctx->diag.filename);
     int line_no = 1;
     size_t pos = 0;
@@ -2371,7 +2446,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
         return -1;
     }
 
-    /* Resolve any forward-referenced EQU constants into immediates */
+    /* Fold forward EQU constants */
     for (int i = 0; i < ctx->insn_count; i++) {
         struct asm_insn *in = &ctx->insns[i];
         if (in->op == OPK_LABEL) continue;
@@ -2387,7 +2462,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
         }
     }
 
-    /* Validate all referenced symbols exist */
+    /* Verify all symbols defined */
     for (int i = 0; i < ctx->sym_count; i++) {
         if (!ctx->syms[i].defined) {
             add_error2(ctx, ctx->syms[i].line, "undefined symbol", ctx->syms[i].name);
@@ -2400,7 +2475,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
     }
     wrk_step("SYM", "all symbols validated & EQU constants folded");
 
-    /* Safety guard: ensure .text ends with ret if last instruction isn't a terminator */
+    /* Append trailing ret guard */
     int last_idx = -1;
     for (int i = ctx->insn_count - 1; i >= 0; i--) {
         if (ctx->insns[i].op != OPK_LABEL) {
@@ -2426,7 +2501,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
         ret_in->line = 1;
     }
 
-    /* Measure unoptimized baseline size (-O0) for telemetry */
+    /* Measure unoptimized baseline size */
     int saved_opt = ctx->opt_level;
     ctx->opt_level = 0;
     if (compute_layout(ctx) != 0) {
@@ -2436,7 +2511,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
     ctx->stats.raw_text_bytes = ctx->text_len;
     wrk_num("BASE", "unoptimized -O0 baseline .text size", (int64_t)ctx->stats.raw_text_bytes, "bytes");
 
-    /* Pass 2: Optimize IR + Encoding + Branch Relaxation */
+    /* Pass 2: optimize and relax */
     ctx->opt_level = saved_opt;
     if (ctx->opt_level >= 1) {
         wrk_step("OPT", "running multi-pass peephole & strength-reduction optimizer");
@@ -2451,7 +2526,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
         relax_branches(ctx);
     }
 
-    /* Pass 3: Emit .text machine bytes & build relocation table (In-Memory Object Stage) */
+    /* Pass 3: emit machine code */
     wrk_step("OBJ", "encoding x86_64 opcodes & building in-memory DASO (.o) object");
     ctx->reloc_count = 0;
     struct emit_buf eb = { ctx->text, 0, MAX_TEXT, 0 };
@@ -2471,7 +2546,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
     ctx->text_len = eb.pos;
     wrk_num("OBJ", "encoded .text machine code", (int64_t)ctx->text_len, "bytes");
 
-    /* Pass 4: Relocating Linker (resolve all .text & .data relocations as PIC) */
+    /* Pass 4: apply PIC relocations */
     uint32_t data_base = (ctx->text_len + 7U) & ~7U;
     wrk_num("LINK", "linking PIC layout (relocations to resolve)", ctx->reloc_count, "relocs");
     for (int i = 0; i < ctx->reloc_count; i++) {
@@ -2514,9 +2589,7 @@ static int assemble_pipeline(struct compasm_ctx *ctx, const char *filename,
     return 0;
 }
 
-/* ============================================================================
- * Public API: Diagnostics, Live Check (for 'em'), Execution, CLI Command
- * ============================================================================ */
+/* Public API and CLI command */
 
 int compasm_is_dasx(const char *data, size_t size) {
     if (!data || size < sizeof(struct dasx_header)) return 0;
@@ -2609,6 +2682,15 @@ int compasm_exec_file(const char *resolved_path, int quiet) {
 
     struct dasx_header hdr;
     memcpy(&hdr, f->data, sizeof(hdr));
+    if (hdr.text_size == 0 || hdr.text_size > MAX_TEXT || hdr.data_size > MAX_DATA) {
+        if (!quiet) {
+            vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
+            vga_puts("run: corrupted DASX executable header\n");
+            vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+            sound_err_beep();
+        }
+        return 1;
+    }
     uint32_t data_base = (hdr.text_size + 7U) & ~7U;
     uint32_t payload_size = data_base + hdr.data_size;
 
@@ -2644,7 +2726,7 @@ int compasm_exec_file(const char *resolved_path, int quiet) {
         return 1;
     }
     memcpy(exec_mem, payload, payload_size);
-    exec_mem[payload_size] = 0xC3; /* safety ret guard */
+    exec_mem[payload_size] = 0xC3; /* Safety ret guard */
     wrk_hex("EXEC", "loaded PIC image into executable RAM at", (uint64_t)(uintptr_t)exec_mem);
     wrk_hex("EXEC", "jumping via trampoline to entry point", (uint64_t)(uintptr_t)(exec_mem + hdr.entry_off));
 
@@ -2685,7 +2767,7 @@ static void derive_out_path(const char *src_path, const char *new_ext, char *out
     strncpy(out_path, src_path, FS_MAX_PATH - 1);
     out_path[FS_MAX_PATH - 1] = '\0';
     size_t len = strlen(out_path);
-    /* Strip .asm or .s extension */
+    /* Strip .asm or .s suffix */
     if (len > 4 && strcasecmp_local(out_path + len - 4, ".asm") == 0) {
         out_path[len - 4] = '\0';
     } else if (len > 2 && strcasecmp_local(out_path + len - 2, ".s") == 0) {
@@ -2775,7 +2857,7 @@ int compasm_compile_file(const char *resolved_src, const char *resolved_out,
         return 1;
     }
 
-    /* Entry offset resolution */
+    /* Resolve executable entry offset */
     uint32_t entry_off = 0;
     if (ctx->entry_sym >= 0 && ctx->syms[ctx->entry_sym].defined &&
         ctx->syms[ctx->entry_sym].section == SEC_TEXT) {
@@ -2798,7 +2880,7 @@ int compasm_compile_file(const char *resolved_src, const char *resolved_out,
         derive_out_path(resolved_src, "", out_path);
     }
 
-    /* Optional: emit intermediate .o (DASO) file when -k is requested */
+    /* Emit optional .o object file */
     char obj_path[FS_MAX_PATH];
     obj_path[0] = '\0';
     if (keep_obj && !check_only) {
@@ -2840,14 +2922,17 @@ int compasm_compile_file(const char *resolved_src, const char *resolved_out,
                     dr.kind = (uint8_t)ctx->relocs[i].kind;
                     memcpy(obuf + p, &dr, sizeof(dr)); p += sizeof(dr);
                 }
-                write_fs_binary(obj_path, obuf, p);
-                wrk_kv("OBJ", "emitted kept DASO (.o) object file", obj_path);
+                if (write_fs_binary(obj_path, obuf, p) == 0) {
+                    wrk_kv("OBJ", "emitted kept DASO (.o) object file", obj_path);
+                } else {
+                    obj_path[0] = '\0';
+                }
                 free(obuf);
             }
         }
     }
 
-    /* Package final linked PIC executable (DASX) */
+    /* Package linked PIC DASX binary */
     uint32_t data_base = (ctx->text_len + 7U) & ~7U;
     uint32_t payload_size = data_base + ctx->data_len;
     size_t total_bin = sizeof(struct dasx_header) + payload_size;
@@ -2901,7 +2986,7 @@ int compasm_compile_file(const char *resolved_src, const char *resolved_out,
         free(bin);
     }
 
-    /* Print build & optimization telemetry */
+    /* Print build summary */
     if (!quiet) {
         vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
         vga_puts("[COMPASM] ");
@@ -3037,7 +3122,12 @@ int cmd_compasm(int argc, char **argv, const char *cwd) {
             check_only = 1;
         } else if (strcmp(argv[i], "-x") == 0 || strcmp(argv[i], "--exec") == 0) {
             exec_only = 1;
-        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-o") == 0) {
+            if (i + 1 >= argc) {
+                vga_puts("compasm: missing output path after -o\n");
+                sound_err_beep();
+                return 1;
+            }
             out_arg = argv[++i];
         } else if (argv[i][0] != '-') {
             src_arg = argv[i];

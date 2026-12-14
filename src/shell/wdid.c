@@ -46,40 +46,41 @@ static int is_header_line(const char *s) {
 }
 
 static void render_status_bar(const struct wdid_entry *entry, size_t top_line) {
-    char status[80];
+    char status[128];
     status[0] = '\0';
 
-    strcat(status, " [WDID] ");
-    strcat(status, entry->name);
-    strcat(status, "(1) | Line ");
+    strncat(status, " [WDID] ", sizeof(status) - strlen(status) - 1);
+    strncat(status, entry->name, sizeof(status) - strlen(status) - 1);
+    strncat(status, "(1) | Line ", sizeof(status) - strlen(status) - 1);
 
     char num[16];
     itoa((int)top_line + 1, num);
-    strcat(status, num);
-    strcat(status, "-");
+    strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "-", sizeof(status) - strlen(status) - 1);
 
     size_t bottom = top_line + PAGER_TEXT_ROWS;
     if (bottom > entry->line_count) {
         bottom = entry->line_count;
     }
     itoa((int)bottom, num);
-    strcat(status, num);
-    strcat(status, "/");
+    strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "/", sizeof(status) - strlen(status) - 1);
 
     itoa((int)entry->line_count, num);
-    strcat(status, num);
+    strncat(status, num, sizeof(status) - strlen(status) - 1);
 
     int pct = 0;
     if (entry->line_count > 0) {
         pct = (int)((bottom * 100) / entry->line_count);
     }
-    strcat(status, " (");
+    strncat(status, " (", sizeof(status) - strlen(status) - 1);
     itoa(pct, num);
-    strcat(status, num);
-    strcat(status, "%) | Wheel/PgUp/PgDn/Arrows | 'q' Exit");
+    strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "%) | Wheel/PgUp/PgDn/Arrows | 'q' Exit", sizeof(status) - strlen(status) - 1);
 
+    size_t slen = strlen(status);
     for (size_t c = 0; c < VGA_WIDTH; c++) {
-        char ch = (c < strlen(status)) ? status[c] : ' ';
+        char ch = (c < slen) ? status[c] : ' ';
         draw_cell(c, PAGER_STATUS_ROW, ch, VGA_COLOR_WHITE, VGA_COLOR_BLUE);
     }
 }
@@ -106,7 +107,7 @@ static void render_page(const struct wdid_entry *entry, size_t top_line) {
                 draw_cell(c, r, ch, fg, VGA_COLOR_BLACK);
             }
         } else {
-            /* Blank line beyond end of document */
+            /* Draw tilde past EOF */
             draw_cell(0, r, '~', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
             for (size_t c = 1; c < VGA_WIDTH; c++) {
                 draw_cell(c, r, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLACK);
@@ -133,7 +134,7 @@ static void run_pager(const struct wdid_entry *entry) {
         if (c == 'q' || c == 'Q' || c == 27) {
             break;
         } else if (c == KEY_SCROLL_UP) {
-            /* Mouse scroll wheel UP: scroll 3 lines */
+            /* Scroll up three lines */
             if (top_line >= 3) {
                 top_line -= 3;
             } else {
@@ -141,26 +142,26 @@ static void run_pager(const struct wdid_entry *entry) {
             }
             render_page(entry, top_line);
         } else if (c == KEY_SCROLL_DOWN) {
-            /* Mouse scroll wheel DOWN: scroll 3 lines */
+            /* Scroll down three lines */
             top_line += 3;
             if (top_line > max_top) {
                 top_line = max_top;
             }
             render_page(entry, top_line);
         } else if (c == KEY_UP || c == 'k' || c == 'K') {
-            /* Line scroll UP */
+            /* Scroll up one line */
             if (top_line > 0) {
                 top_line--;
                 render_page(entry, top_line);
             }
         } else if (c == KEY_DOWN || c == 'j' || c == 'J') {
-            /* Line scroll DOWN */
+            /* Scroll down one line */
             if (top_line < max_top) {
                 top_line++;
                 render_page(entry, top_line);
             }
         } else if (c == KEY_PGUP || c == 'b' || c == 'B') {
-            /* Page scroll UP: 20 lines */
+            /* Scroll up twenty lines */
             if (top_line >= 20) {
                 top_line -= 20;
             } else {
@@ -168,18 +169,18 @@ static void run_pager(const struct wdid_entry *entry) {
             }
             render_page(entry, top_line);
         } else if (c == KEY_PGDN || c == ' ') {
-            /* Page scroll DOWN: 20 lines */
+            /* Scroll down twenty lines */
             top_line += 20;
             if (top_line > max_top) {
                 top_line = max_top;
             }
             render_page(entry, top_line);
         } else if (c == KEY_HOME || c == 'g') {
-            /* Jump to beginning */
+            /* Jump to document top */
             top_line = 0;
             render_page(entry, top_line);
         } else if (c == KEY_END || c == 'G') {
-            /* Jump to end */
+            /* Jump to document end */
             top_line = max_top;
             render_page(entry, top_line);
         }

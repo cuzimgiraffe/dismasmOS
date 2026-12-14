@@ -8,11 +8,14 @@ extern void idt_load(struct idt_ptr *ptr);
 extern void isr_kbd_entry(void);
 extern void isr_mouse_entry(void);
 extern void isr_syscall_entry(void);
+extern void isr_exc_noerr(void);
+extern void isr_exc_err(void);
 extern void isr_default(void);
 
 static struct idt_entry idt[256];
 static struct idt_ptr idt_p;
 
+/* Register 64-bit IDT interrupt gate */
 void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
     idt[num].base_low = (uint16_t)(base & 0xFFFF);
     idt[num].selector = sel;
@@ -23,6 +26,7 @@ void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
     idt[num].zero = 0;
 }
 
+/* Print signed 64-bit decimal integer */
 static void print_i64(int64_t val) {
     char buf[32];
     int idx = 0;
@@ -46,26 +50,38 @@ static void print_i64(int64_t val) {
     }
 }
 
-/*
- * dismasmOS int 0x80 Syscall ABI for compiled x86_64 user ASM programs:
- *   rax = 1 : SYS_WRITE     (rsi = ptr, rdx = len or 0 for NUL-terminated) -> rax = bytes written
- *   rax = 2 : SYS_PRINT_INT (rdi = signed 64-bit integer)
- *   rax = 3 : SYS_PRINT_HEX (rdi = unsigned 64-bit integer)
- *   rax = 4 : SYS_PUTCHAR   (rdi = ASCII char)
- *   rax = 5 : SYS_SETCOLOR  (rdi = fg 0..15, rsi = bg 0..15)
- *   rax = 6 : SYS_CLEAR     (clear VGA screen)
- *   rax = 7 : SYS_GETCHAR   () -> rax = keycode / ASCII
- *   rax = 8 : SYS_RDTSC     () -> rax = 64-bit CPU TSC
- *   rax = 9 : SYS_SLEEP     (rdi = io_wait iterations, capped at 5000000)
- *   rax = 60: SYS_EXIT      (rdi = exit code)
- */
+/* Handle CPU exceptions safely */
+void exc_handler(uint64_t has_err, uint64_t err_code, uint64_t rip) {
+    char hex[17];
+    vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
+    vga_puts("\n[FAULT] CPU exception at RIP=0x");
+    utoa_hex(rip, hex);
+    vga_puts(hex);
+    if (has_err) {
+        vga_puts(" err=0x");
+        utoa_hex(err_code, hex);
+        vga_puts(hex);
+    }
+    vga_putchar('\n');
+    vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+
+    /* Unwind user ASM execution cleanly */
+    if (compasm_in_exec) {
+        compasm_longjmp_exit((uint64_t)-1);
+    }
+
+    /* Halt on fatal kernel fault */
+    __asm__ volatile("cli; 1: hlt; jmp 1b");
+}
+
+/* Dispatch int 0x80 user syscalls */
 void syscall_handler(struct syscall_regs *regs) {
     if (!regs) {
         return;
     }
 
     switch (regs->rax) {
-        case 1: { /* SYS_WRITE */
+        case 1: { /* Print string to VGA */
             const char *s = (const char *)(uintptr_t)regs->rsi;
             uint64_t len = regs->rdx;
             if (!s) {
@@ -86,12 +102,12 @@ void syscall_handler(struct syscall_regs *regs) {
             }
             break;
         }
-        case 2: { /* SYS_PRINT_INT */
+        case 2: { /* Print signed 64-bit integer */
             print_i64((int64_t)regs->rdi);
             regs->rax = 0;
             break;
         }
-        case 3: { /* SYS_PRINT_HEX */
+        case 3: { /* Print 64-bit hex value */
             char hex[17];
             utoa_hex(regs->rdi, hex);
             vga_puts("0x");
@@ -99,34 +115,34 @@ void syscall_handler(struct syscall_regs *regs) {
             regs->rax = 0;
             break;
         }
-        case 4: { /* SYS_PUTCHAR */
+        case 4: { /* Print single ASCII character */
             vga_putchar((char)(regs->rdi & 0xFF));
             regs->rax = 0;
             break;
         }
-        case 5: { /* SYS_SETCOLOR */
+        case 5: { /* Set VGA foreground/background color */
             uint8_t fg = (uint8_t)(regs->rdi & 0x0F);
             uint8_t bg = (uint8_t)(regs->rsi & 0x0F);
             vga_set_color(fg, bg);
             regs->rax = 0;
             break;
         }
-        case 6: { /* SYS_CLEAR */
+        case 6: { /* Clear console screen */
             vga_clear();
             regs->rax = 0;
             break;
         }
-        case 7: { /* SYS_GETCHAR */
+        case 7: { /* Read next keyboard key */
             regs->rax = (uint64_t)kbd_getchar();
             break;
         }
-        case 8: { /* SYS_RDTSC */
+        case 8: { /* Read CPU timestamp counter */
             uint32_t lo = 0, hi = 0;
             __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
             regs->rax = ((uint64_t)hi << 32) | lo;
             break;
         }
-        case 9: { /* SYS_SLEEP */
+        case 9: { /* Short I/O wait delay */
             uint64_t cnt = regs->rdi;
             if (cnt > 5000000ULL) cnt = 5000000ULL;
             for (volatile uint64_t i = 0; i < cnt; i++) {
@@ -135,7 +151,7 @@ void syscall_handler(struct syscall_regs *regs) {
             regs->rax = 0;
             break;
         }
-        case 60: { /* SYS_EXIT */
+        case 60: { /* Exit program cleanly */
             if (compasm_in_exec) {
                 compasm_longjmp_exit(regs->rdi);
             }
@@ -148,19 +164,30 @@ void syscall_handler(struct syscall_regs *regs) {
     }
 }
 
+/* Initialize 256-entry 64-bit IDT */
 void idt_init(void) {
     idt_p.limit = (uint16_t)(sizeof(struct idt_entry) * 256 - 1);
     idt_p.base = (uint64_t)(uintptr_t)&idt;
 
     memset(&idt, 0, sizeof(struct idt_entry) * 256);
 
-    for (int i = 0; i < 256; i++) {
+    /* Bind CPU exception vectors 0..31 */
+    for (int i = 0; i < 32; i++) {
+        int has_err = (i == 8 || i == 10 || i == 11 || i == 12 ||
+                       i == 13 || i == 14 || i == 17 || i == 21);
+        uint64_t handler = has_err ? (uint64_t)(uintptr_t)isr_exc_err
+                                   : (uint64_t)(uintptr_t)isr_exc_noerr;
+        idt_set_gate((uint8_t)i, handler, 0x08, 0x8E);
+    }
+
+    /* Bind default IRQ handler 32..255 */
+    for (int i = 32; i < 256; i++) {
         idt_set_gate((uint8_t)i, (uint64_t)(uintptr_t)isr_default, 0x08, 0x8E);
     }
 
+    /* Register keyboard, mouse, syscall gates */
     idt_set_gate(33, (uint64_t)(uintptr_t)isr_kbd_entry, 0x08, 0x8E);
     idt_set_gate(44, (uint64_t)(uintptr_t)isr_mouse_entry, 0x08, 0x8E);
-    /* Vector 0x80 (128): 64-bit Trap Gate (0x8F) for user ASM syscalls */
     idt_set_gate(0x80, (uint64_t)(uintptr_t)isr_syscall_entry, 0x08, 0x8F);
 
     idt_load(&idt_p);

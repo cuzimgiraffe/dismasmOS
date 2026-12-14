@@ -17,6 +17,7 @@ const char *SYSTEM_BUILD   = "VF001.04.0.2026";
 #include "ata.h"
 #include "ntfs.h"
 #include "pr_mon.h"
+#include "idt.h"
 
 
 #define CMD_MAX_LEN 128
@@ -56,15 +57,44 @@ static void sys_shutdown(void) {
 static void sys_reboot(void) {
     uint8_t temp;
     __asm__ volatile("cli");
-    do {
+    for (int i = 0; i < 100000; i++) {
         temp = inb(0x64);
         if (temp & 1) {
             inb(0x60);
         }
-    } while (temp & 2);
+        if (!(temp & 2)) {
+            break;
+        }
+    }
     outb(0x64, 0xFE);
     while (1) {
         __asm__ volatile("hlt");
+    }
+}
+
+static void print_u64_dec(uint64_t val) {
+    char buf[24];
+    int i = 0;
+    if (val == 0) {
+        vga_putchar('0');
+        return;
+    }
+    while (val > 0 && i < 22) {
+        buf[i++] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    }
+    while (i > 0) {
+        vga_putchar(buf[--i]);
+    }
+}
+
+static void print_i64_dec(int64_t val) {
+    if (val < 0) {
+        vga_putchar('-');
+        uint64_t u = (uint64_t)(-(val + 1LL)) + 1ULL;
+        print_u64_dec(u);
+    } else {
+        print_u64_dec((uint64_t)val);
     }
 }
 
@@ -380,6 +410,13 @@ static int cmd_dump(int argc, char **argv) {
         if (len > 512) len = 512;
     }
 
+    /* Enforce 1 GiB identity-mapped limit */
+    if (addr >= 0x40000000ULL || len > 0x40000000ULL - addr) {
+        vga_puts("dump: address outside mapped 1 GiB RAM (0x00000000-0x3FFFFFFF)\n");
+        sound_error();
+        return 1;
+    }
+
     uint8_t *ptr = (uint8_t *)(uintptr_t)addr;
     char hex_byte[17];
 
@@ -480,10 +517,18 @@ static int64_t calc_parse_term(void) {
                     calc_err = 2;
                     break;
                 }
+                if (v == (-9223372036854775807LL - 1LL) && rhs == -1) {
+                    calc_err = 3;
+                    break;
+                }
                 v /= rhs;
             } else if (op == '%') {
                 if (rhs == 0) {
                     calc_err = 2;
+                    break;
+                }
+                if (v == (-9223372036854775807LL - 1LL) && rhs == -1) {
+                    calc_err = 3;
                     break;
                 }
                 v %= rhs;
@@ -522,8 +567,8 @@ static int cmd_calc(int argc, char **argv) {
     char buf[128];
     buf[0] = '\0';
     for (int i = 1; i < argc; i++) {
-        if (i > 1) strcat(buf, " ");
-        strcat(buf, argv[i]);
+        if (i > 1) strncat(buf, " ", sizeof(buf) - strlen(buf) - 1);
+        strncat(buf, argv[i], sizeof(buf) - strlen(buf) - 1);
     }
     calc_ptr = buf;
     calc_err = 0;
@@ -543,18 +588,16 @@ static int cmd_calc(int argc, char **argv) {
         sound_error();
         return 1;
     }
+    if (calc_err == 3) {
+        vga_puts("calc error: signed division overflow\n");
+        sound_error();
+        return 1;
+    }
 
-    char num[32];
     vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
     vga_puts("Result: ");
     vga_set_color(VGA_COLOR_LIGHT_GREEN, VGA_COLOR_BLACK);
-    if (res < 0) {
-        vga_putchar('-');
-        itoa((int)(-res), num);
-    } else {
-        itoa((int)res, num);
-    }
-    vga_puts(num);
+    print_i64_dec(res);
     vga_set_color(VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
     vga_puts(" (");
     print_hex((uint64_t)res);
@@ -564,6 +607,27 @@ static int cmd_calc(int argc, char **argv) {
 }
 
 static uint8_t asm_payload[256];
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int parse_hex_byte(const char *s, size_t len, uint8_t *out) {
+    if (len == 0 || len > 2) return -1;
+    int hi = hex_nibble(s[0]);
+    if (hi < 0) return -1;
+    if (len == 1) {
+        *out = (uint8_t)hi;
+        return 0;
+    }
+    int lo = hex_nibble(s[1]);
+    if (lo < 0) return -1;
+    *out = (uint8_t)((hi << 4) | lo);
+    return 0;
+}
 
 static int cmd_asm(int argc, char **argv) {
     if (argc < 2) {
@@ -610,18 +674,33 @@ static int cmd_asm(int argc, char **argv) {
         return 0;
     }
 
+    /* Decode raw hexadecimal machine bytes */
     size_t count = 0;
     for (int i = 1; i < argc; i++) {
         char *tok = argv[i];
         if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) tok += 2;
         size_t tlen = strlen(tok);
+        if (tlen == 0) {
+            vga_puts("asm: invalid hex bytecode\n");
+            sound_error();
+            return 1;
+        }
         for (size_t k = 0; k < tlen; k += 2) {
-            if (count >= sizeof(asm_payload) - 2) break;
-            char sub[3];
-            sub[0] = tok[k];
-            sub[1] = (k + 1 < tlen) ? tok[k + 1] : '\0';
-            sub[2] = '\0';
-            asm_payload[count++] = (uint8_t)parse_num(sub);
+            if (count >= sizeof(asm_payload) - 2) {
+                vga_puts("asm: bytecode exceeds 254-byte buffer\n");
+                sound_error();
+                return 1;
+            }
+            size_t step = (k + 1 < tlen) ? 2 : 1;
+            uint8_t byte_val = 0;
+            if (parse_hex_byte(tok + k, step, &byte_val) != 0) {
+                vga_puts("asm: invalid hex bytecode: ");
+                vga_puts(argv[i]);
+                vga_putchar('\n');
+                sound_error();
+                return 1;
+            }
+            asm_payload[count++] = byte_val;
         }
     }
 
@@ -635,18 +714,15 @@ static int cmd_asm(int argc, char **argv) {
         asm_payload[count++] = 0xC3;
     }
 
-    typedef uint64_t (*asm_call_t)(void);
-    asm_call_t code = (asm_call_t)(uintptr_t)asm_payload;
-    uint64_t out_rax = code();
+    /* Execute via fault-safe ABI trampoline */
+    uint64_t out_rax = compasm_exec_trampoline((void *)asm_payload);
 
-    char num[32];
     vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
     vga_puts("ASM Return RAX: ");
     vga_set_color(VGA_COLOR_LIGHT_GREEN, VGA_COLOR_BLACK);
     print_hex(out_rax);
     vga_puts(" (");
-    itoa((int)out_rax, num);
-    vga_puts(num);
+    print_u64_dec(out_rax);
     vga_puts(")\n");
     vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
     return 0;
@@ -682,9 +758,9 @@ static int cmd_colr(int argc, char **argv) {
     arg_buf[0] = '\0';
     for (int i = 1; i < argc; i++) {
         if (i > 1) {
-            strcat(arg_buf, " ");
+            strncat(arg_buf, " ", sizeof(arg_buf) - strlen(arg_buf) - 1);
         }
-        strcat(arg_buf, argv[i]);
+        strncat(arg_buf, argv[i], sizeof(arg_buf) - strlen(arg_buf) - 1);
     }
 
     int color = vga_parse_color(arg_buf);
@@ -1034,7 +1110,12 @@ static int cmd_rm(int argc, char **argv) {
         vga_putchar('\n');
         return 0;
     } else {
-        vga_puts("rm: file not found: ");
+        struct fs_file *existing = fs_find(resolved);
+        if (existing && existing->is_dir) {
+            vga_puts("rm: directory not empty: ");
+        } else {
+            vga_puts("rm: file not found: ");
+        }
         vga_puts(argv[1]);
         vga_putchar('\n');
         sound_error();
@@ -1043,7 +1124,9 @@ static int cmd_rm(int argc, char **argv) {
 }
 
 static void cmd_uname(void) {
-    vga_puts("dismasmOS 1.2 (x86_64 Long Mode 64-Bit)\nCreation of the Saviour\nMay God lead this Creation\n");
+    vga_puts("dismasmOS ");
+    vga_puts(SYSTEM_VERSION);
+    vga_puts(" (x86_64 Long Mode 64-Bit)\nCreation of the Saviour\nMay God lead this Creation\n");
 }
 
 static void cmd_toc(void) {
@@ -1058,17 +1141,17 @@ static void cmd_toc(void) {
     fs_ata_list_toc();
 }
 
-static void cmd_atasave(int argc, char **argv) {
+static int cmd_atasave(int argc, char **argv) {
     if (ntfs_is_mounted()) {
         vga_set_color(VGA_COLOR_YELLOW, VGA_COLOR_BLACK);
         vga_puts("[WARN] NTFS volume is active! Use 'ntfswrite' or '/ntfs/...' instead,\n"
                  "       so Sector 0 (NTFS VBR) is not overwritten by the raw ToC.\n");
         vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
-        return;
+        return 1;
     }
     if (argc < 3) {
         vga_puts("usage: atasave <8_char_name> <content>\n");
-        return;
+        return 1;
     }
     char name8[8];
     memset(name8, ' ', 8);
@@ -1086,18 +1169,19 @@ static void cmd_atasave(int argc, char **argv) {
         vga_puts("Error writing to ATA sectors!\n");
     }
     vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+    return (res == 0) ? 0 : 1;
 }
 
-static void cmd_ataload(int argc, char **argv) {
+static int cmd_ataload(int argc, char **argv) {
     if (ntfs_is_mounted()) {
         vga_set_color(VGA_COLOR_YELLOW, VGA_COLOR_BLACK);
         vga_puts("[WARN] NTFS volume is active! Use 'ntfscat' or 'cat /ntfs/...' instead.\n");
         vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
-        return;
+        return 1;
     }
     if (argc < 2) {
         vga_puts("usage: ataload <8_char_name>\n");
-        return;
+        return 1;
     }
     char name8[8];
     memset(name8, ' ', 8);
@@ -1119,11 +1203,14 @@ static void cmd_ataload(int argc, char **argv) {
         load_buf[bytes < 4095 ? bytes : 4095] = '\0';
         vga_puts(load_buf);
         vga_putchar('\n');
+        vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+        return 0;
     } else {
         vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
         vga_puts("Error: File not found in ToC or ATA I/O error!\n");
+        vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+        return 1;
     }
-    vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
 }
 
 static int cmd_ntfsformat(int argc, char **argv) {
@@ -1315,48 +1402,58 @@ static int cmd_ntfstouch(int argc, char **argv) {
     return 0;
 }
 
-static void cmd_pr(int argc, char **argv) {
-    /* When 'pr' is invoked without arguments or with 'live'/'mon', launch the live monitor */
+static int cmd_pr(int argc, char **argv) {
+    /* Launch live hardware monitor */
     if (argc < 2 || strcmp(argv[1], "live") == 0 || strcmp(argv[1], "mon") == 0) {
         pr_monitor_loop();
-        return;
+        return 0;
     }
 
+    int res = 0;
     if (strcmp(argv[1], "start") == 0) {
         if (argc < 3) {
             vga_puts("usage: pr start <process>\n");
-            return;
+            sound_error();
+            return 1;
         }
-        proc_start(argv[2]);
+        res = proc_start(argv[2]);
     } else if (strcmp(argv[1], "kill") == 0) {
         if (argc < 3) {
             vga_puts("usage: pr kill <process>\n");
-            return;
+            sound_error();
+            return 1;
         }
-        proc_kill(argv[2]);
+        res = proc_kill(argv[2]);
     } else if (strcmp(argv[1], "status") == 0) {
         if (argc >= 3) {
             proc_status(argv[2]);
         } else {
             proc_status_all();
         }
+        return 0;
     } else if (strcmp(argv[1], "-c") == 0) {
         if (argc < 4) {
             vga_puts("usage: pr -c <comment> <process>\n");
-            return;
+            sound_error();
+            return 1;
         }
         char comment_buf[PROC_COMMENT_MAX];
         comment_buf[0] = '\0';
         for (int i = 2; i < argc - 1; i++) {
             if (i > 2) {
-                strcat(comment_buf, " ");
+                strncat(comment_buf, " ", sizeof(comment_buf) - strlen(comment_buf) - 1);
             }
-            strcat(comment_buf, argv[i]);
+            strncat(comment_buf, argv[i], sizeof(comment_buf) - strlen(comment_buf) - 1);
         }
-        proc_set_comment(argv[argc - 1], comment_buf);
+        res = proc_set_comment(argv[argc - 1], comment_buf);
     } else {
-        proc_start(argv[1]);
+        res = proc_start(argv[1]);
     }
+    if (res != 0) {
+        sound_error();
+        return 1;
+    }
+    return 0;
 }
 
 static void cmd_em(int argc, char **argv) {
@@ -1463,17 +1560,14 @@ static int execute_command(int argc, char **argv) {
         cmd_lang(argc, argv);
         return 0;
     } else if (strcmp(argv[0], "pr") == 0) {
-        cmd_pr(argc, argv);
-        return 0;
+        return cmd_pr(argc, argv);
     } else if (strcmp(argv[0], "toc") == 0 || strcmp(argv[0], "atals") == 0) {
         cmd_toc();
         return 0;
     } else if (strcmp(argv[0], "atasave") == 0) {
-        cmd_atasave(argc, argv);
-        return 0;
+        return cmd_atasave(argc, argv);
     } else if (strcmp(argv[0], "ataload") == 0) {
-        cmd_ataload(argc, argv);
-        return 0;
+        return cmd_ataload(argc, argv);
     } else if (strcmp(argv[0], "blkid") == 0 || strcmp(argv[0], "lsblk") == 0) {
         ntfs_print_blkid();
         return 0;
@@ -1501,7 +1595,7 @@ static int execute_command(int argc, char **argv) {
         sys_reboot();
         return 0;
     } else {
-        /* Support direct execution of compiled DASX programs via ./prog, /path/prog, or prog */
+        /* Execute compiled DASX binary directly */
         char resolved[FS_MAX_PATH];
         fs_resolve_path(shell_cwd, argv[0], resolved);
         struct fs_file *exec_f = fs_find(resolved);
@@ -1526,13 +1620,24 @@ static void print_prompt(void) {
     vga_puts(" | >>> ");
 }
 
-static char *find_pipe_outside_quotes(char *s) {
+static char *find_char_outside_quotes(char *s, char target) {
     int in_sq = 0;
     int in_dq = 0;
     for (char *p = s; *p != '\0'; p++) {
         if (*p == '\'' && !in_dq) in_sq = !in_sq;
         else if (*p == '"' && !in_sq) in_dq = !in_dq;
-        else if (!in_sq && !in_dq && *p == '|') return p;
+        else if (!in_sq && !in_dq && *p == target) return p;
+    }
+    return NULL;
+}
+
+static char *find_and_outside_quotes(char *s) {
+    int in_sq = 0;
+    int in_dq = 0;
+    for (char *p = s; *p != '\0'; p++) {
+        if (*p == '\'' && !in_dq) in_sq = !in_sq;
+        else if (*p == '"' && !in_sq) in_dq = !in_dq;
+        else if (!in_sq && !in_dq && p[0] == '&' && p[1] == '&') return p;
     }
     return NULL;
 }
@@ -1542,7 +1647,7 @@ static int handle_single_command(char *cmd_buf) {
     char wrk_label[CMD_MAX_LEN];
     wrk_label[0] = '\0';
 
-    char *pipe_pos = find_pipe_outside_quotes(cmd_buf);
+    char *pipe_pos = find_char_outside_quotes(cmd_buf, '|');
     if (pipe_pos != NULL) {
         *pipe_pos = '\0';
         char *rhs = pipe_pos + 1;
@@ -1582,7 +1687,7 @@ static int handle_single_command(char *cmd_buf) {
     }
 
     int ret_code = 0;
-    char *redir = strchr(cmd_buf, '>');
+    char *redir = find_char_outside_quotes(cmd_buf, '>');
     if (redir != NULL) {
         *redir = '\0';
         char *target = redir + 1;
@@ -1642,7 +1747,14 @@ static int handle_single_command(char *cmd_buf) {
                 }
                 fs_log_change("CREATED", "root", resolved_target);
             }
-            fs_write(resolved_target, text, strlen(text));
+            if (fs_write(resolved_target, text, strlen(text)) != 0) {
+                vga_puts("error: cannot write file: ");
+                vga_puts(resolved_target);
+                vga_putchar('\n');
+                sound_error();
+                if (wrk_mode) wrk_end(wrk_label, 1);
+                return 1;
+            }
             if (exists) {
                 fs_log_change("EDITED", "root", resolved_target);
             }
@@ -1663,7 +1775,7 @@ static int handle_single_command(char *cmd_buf) {
 static void handle_line(char *cmd_buf) {
     char *p = cmd_buf;
     while (*p != '\0') {
-        char *sep = strstr(p, "&&");
+        char *sep = find_and_outside_quotes(p);
         if (sep != NULL) {
             *sep = '\0';
             char *sub = p;

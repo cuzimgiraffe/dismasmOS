@@ -6,17 +6,13 @@
 #include "string.h"
 #include "types.h"
 
-/* ============================================================================
- * em: Lightweight Syntax-Highlighting & Error-Aware Full-Screen Text Editor
- * Supports: ASM (.asm/.s), Python (.py), Plain Text (.txt), System Files
- *           (.cfg/.conf/.sys/.map/fstab/etc.), Bash (.sh), Markdown (.md)
- * ============================================================================ */
+/* Lightweight syntax-highlighting full-screen editor */
 
 #define EM_BUF_SIZE     FS_MAX_FILESIZE
 #define EM_TEXT_ROWS    23
 #define EM_STATUS_ROW   23
 #define EM_CMD_ROW      24
-#define EM_GUTTER_W     5   /* " 12 |" or "!12 |" */
+#define EM_GUTTER_W     5   /* Line number gutter width */
 #define EM_TEXT_COLS    (VGA_WIDTH - EM_GUTTER_W)
 
 #define MODE_EDIT       0
@@ -47,9 +43,7 @@ static const char *cur_filename = NULL;
 
 static struct compasm_diag_report live_diag;
 
-/* ============================================================================
- * Syntax Keyword Tables (compact, read-only, zero heap allocation)
- * ============================================================================ */
+/* Read-only syntax keyword tables */
 
 static const char * const kw_asm_mnem[] = {
     "mov", "lea", "xchg", "movzx", "movsx", "movsxd",
@@ -138,9 +132,7 @@ static const char * const kw_bash_kw[] = {
     NULL
 };
 
-/* ============================================================================
- * Helpers
- * ============================================================================ */
+/* Character and string helpers */
 
 static int is_dig(char c) { return (c >= '0' && c <= '9'); }
 static int is_hex(char c) { return is_dig(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
@@ -207,26 +199,26 @@ static void detect_file_type(void) {
     cur_file_type = FT_TXT;
     if (!cur_filename) return;
 
-    /* 1. Assembly files (checked first, even in /boot/boot.s!) */
+    /* Match assembly source files */
     if (ends_with_ci(cur_filename, ".asm") || ends_with_ci(cur_filename, ".s") ||
         ends_with_ci(cur_filename, ".inc") || ends_with_ci(cur_filename, ".nasm")) {
         cur_file_type = FT_ASM;
         return;
     }
 
-    /* 2. Python files */
+    /* Match Python source files */
     if (ends_with_ci(cur_filename, ".py") || ends_with_ci(cur_filename, ".pyw")) {
         cur_file_type = FT_PYTHON;
         return;
     }
 
-    /* 3. Bash scripts */
+    /* Match shell script files */
     if (ends_with_ci(cur_filename, ".sh") || ends_with_ci(cur_filename, ".bash")) {
         cur_file_type = FT_BASH;
         return;
     }
 
-    /* 4. Markdown */
+    /* Match Markdown documentation files */
     if (ends_with_ci(cur_filename, ".md") || ends_with_ci(cur_filename, ".markdown") ||
         strstr(cur_filename, "README") || strstr(cur_filename, "readme") ||
         strstr(cur_filename, "CHANGES") || strstr(cur_filename, "changes")) {
@@ -234,7 +226,7 @@ static void detect_file_type(void) {
         return;
     }
 
-    /* 5. System & Configuration files */
+    /* Match system and config files */
     if (ends_with_ci(cur_filename, ".cfg") || ends_with_ci(cur_filename, ".conf") ||
         ends_with_ci(cur_filename, ".ini") || ends_with_ci(cur_filename, ".sys") ||
         ends_with_ci(cur_filename, ".map") || ends_with_ci(cur_filename, ".ld") ||
@@ -250,23 +242,21 @@ static void detect_file_type(void) {
         return;
     }
 
-    /* 6. Plain text files */
+    /* Match plain text files */
     if (ends_with_ci(cur_filename, ".txt") || ends_with_ci(cur_filename, ".log") ||
         ends_with_ci(cur_filename, ".note")) {
         cur_file_type = FT_TXT;
         return;
     }
 
-    /* 7. Content shebang detection */
+    /* Detect script shebang line */
     if (buf_len >= 2 && buffer[0] == '#' && buffer[1] == '!') {
         if (strstr(buffer, "python")) { cur_file_type = FT_PYTHON; return; }
         if (strstr(buffer, "bash") || strstr(buffer, "sh")) { cur_file_type = FT_BASH; return; }
     }
 }
 
-/* ============================================================================
- * Live Error & Syntax Diagnostics Engine
- * ============================================================================ */
+/* Live syntax diagnostics engine */
 
 static void diag_add(int line, const char *msg) {
     if (live_diag.error_count >= COMPASM_MAX_ERRORS) return;
@@ -296,7 +286,7 @@ static void check_python_errors(void) {
         while (pos < buf_len && buffer[pos] != '\n') pos++;
         size_t len = pos - start;
 
-        /* Trim leading/trailing spaces */
+        /* Trim leading and trailing whitespace */
         size_t a = start;
         while (a < start + len && (buffer[a] == ' ' || buffer[a] == '\t')) a++;
         size_t b = start + len;
@@ -326,7 +316,7 @@ static void check_python_errors(void) {
             } else if (par > 0 || brk > 0 || brc > 0) {
                 diag_add(line, "unclosed bracket on line");
             } else {
-                /* Check block keywords requiring trailing ':' */
+                /* Check block header trailing colon */
                 size_t wlen = 0;
                 while (a + wlen < code_end && is_id_c(buffer[a + wlen])) wlen++;
                 static const char * const blk[] = {
@@ -412,9 +402,7 @@ static void refresh_diagnostics(void) {
     }
 }
 
-/* ============================================================================
- * Cursor & Line Metrics
- * ============================================================================ */
+/* Cursor and line metrics */
 
 static int count_total_lines(void) {
     int lines = 1;
@@ -469,15 +457,13 @@ static void ensure_cursor_visible(void) {
     if (scroll_col < 0) scroll_col = 0;
 }
 
-/* ============================================================================
- * Per-Line Syntax Highlighter (writes fg color array for one line)
- * ============================================================================ */
+/* Per-line syntax highlighter */
 
 static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_err_line) {
     uint8_t base_fg = VGA_COLOR_WHITE;
     for (size_t i = 0; i < len; i++) fg_out[i] = base_fg;
 
-    /* Helper palette adjusted for readability on red error background */
+    /* Choose palette for row background */
     uint8_t c_comment  = is_err_line ? VGA_COLOR_LIGHT_GREY  : VGA_COLOR_DARK_GREY;
     uint8_t c_keyword  = is_err_line ? VGA_COLOR_LIGHT_CYAN  : VGA_COLOR_LIGHT_CYAN;
     uint8_t c_reg      = is_err_line ? VGA_COLOR_YELLOW      : VGA_COLOR_YELLOW;
@@ -488,17 +474,17 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
     uint8_t c_punct    = is_err_line ? VGA_COLOR_LIGHT_GREY  : VGA_COLOR_LIGHT_GREY;
     uint8_t c_path     = is_err_line ? VGA_COLOR_LIGHT_CYAN  : VGA_COLOR_LIGHT_BLUE;
 
-    /* --- 1. ASSEMBLY --- */
+    /* Highlight assembly syntax */
     if (cur_file_type == FT_ASM) {
         size_t i = 0;
         while (i < len) {
             char ch = s[i];
-            /* Comments: ; or # or // */
+            /* Highlight ASM line comments */
             if (ch == ';' || ch == '#' || (ch == '/' && i + 1 < len && s[i + 1] == '/')) {
                 for (; i < len; i++) fg_out[i] = c_comment;
                 break;
             }
-            /* Strings / chars */
+            /* Highlight string or char literal */
             if (ch == '"' || ch == '\'') {
                 char q = ch;
                 fg_out[i++] = c_string;
@@ -513,7 +499,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
                 }
                 continue;
             }
-            /* Numbers (0x.., 0b.., decimal, 80h) */
+            /* Highlight numeric literals */
             if (is_dig(ch)) {
                 size_t st = i;
                 if (ch == '0' && i + 1 < len && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
@@ -529,7 +515,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
                 for (size_t k = st; k < i; k++) fg_out[k] = c_number;
                 continue;
             }
-            /* Identifiers / Directives / Registers / Mnemonics / Labels */
+            /* Highlight keywords, registers, and labels */
             if (isalpha(ch) || ch == '_' || ch == '.' || ch == '%') {
                 size_t st = i;
                 i++;
@@ -557,7 +543,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
         return;
     }
 
-    /* --- 2. PYTHON --- */
+    /* Highlight Python syntax */
     if (cur_file_type == FT_PYTHON) {
         size_t i = 0;
         while (i < len) {
@@ -601,7 +587,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
                 if (in_list_cs(s + st, wlen, kw_py_kw)) col = c_keyword;
                 else if (in_list_cs(s + st, wlen, kw_py_const)) col = c_dir;
                 else if (in_list_cs(s + st, wlen, kw_py_builtin)) col = c_reg;
-                else if (i < len && s[i] == '(') col = c_reg; /* function call */
+                else if (i < len && s[i] == '(') col = c_reg; /* Function call identifier */
                 for (size_t k = st; k < i; k++) fg_out[k] = col;
                 continue;
             }
@@ -614,7 +600,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
         return;
     }
 
-    /* --- 3. SYSTEM & CONFIG FILES --- */
+    /* Highlight system config syntax */
     if (cur_file_type == FT_SYS) {
         size_t a = 0;
         while (a < len && (s[a] == ' ' || s[a] == '\t')) a++;
@@ -627,7 +613,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
             return;
         }
 
-        /* Find '=' outside quotes to highlight KEY=VALUE pairs */
+        /* Locate key-value assignment operator */
         int eq_pos = -1;
         {
             int in_q = 0;
@@ -658,7 +644,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
                 fg_out[i++] = (ch == '{' || ch == '}') ? c_dir : c_punct;
                 continue;
             }
-            /* Paths like /boot/grub.cfg or /ntfs */
+            /* Highlight absolute filesystem paths */
             if (ch == '/' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == '=')) {
                 size_t st = i++;
                 while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '"' && s[i] != ',') i++;
@@ -691,7 +677,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
         return;
     }
 
-    /* --- 4. BASH --- */
+    /* Highlight shell script syntax */
     if (cur_file_type == FT_BASH) {
         size_t i = 0;
         while (i < len) {
@@ -729,7 +715,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
         return;
     }
 
-    /* --- 5. MARKDOWN --- */
+    /* Highlight Markdown syntax */
     if (cur_file_type == FT_MARKDOWN) {
         size_t a = 0;
         while (a < len && s[a] == ' ') a++;
@@ -763,22 +749,22 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
         return;
     }
 
-    /* --- 6. PLAIN TEXT (.txt / .log / generic) --- */
+    /* Highlight plain text notes */
     {
         size_t a = 0;
         while (a < len && (s[a] == ' ' || s[a] == '\t')) a++;
-        /* Divider lines (=== or ---) */
+        /* Highlight horizontal divider lines */
         if (a + 2 < len && ((s[a] == '=' && s[a + 1] == '=' && s[a + 2] == '=') ||
                             (s[a] == '-' && s[a + 1] == '-' && s[a + 2] == '-'))) {
             for (size_t i = a; i < len; i++) fg_out[i] = c_comment;
             return;
         }
-        /* Comment lines (# or //) */
+        /* Highlight comment lines */
         if (a < len && (s[a] == '#' || (s[a] == '/' && a + 1 < len && s[a + 1] == '/'))) {
             for (size_t i = a; i < len; i++) fg_out[i] = c_comment;
             return;
         }
-        /* Section heading: ALL-CAPS line or short line ending with ':' */
+        /* Highlight uppercase or colon headings */
         if (a < len && isalpha(s[a])) {
             int has_alpha = 0, has_lower = 0;
             for (size_t i = a; i < len; i++) {
@@ -791,7 +777,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
                 return;
             }
         }
-        /* Bullet / numbered list prefix */
+        /* Highlight list bullet prefix */
         if (a + 1 < len && (s[a] == '-' || s[a] == '*' || s[a] == '+') && s[a + 1] == ' ') {
             fg_out[a] = c_reg;
         }
@@ -845,9 +831,7 @@ static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_er
     }
 }
 
-/* ============================================================================
- * Renderer (Direct 80x25 VGA Buffer, Zero Flicker)
- * ============================================================================ */
+/* Direct VGA screen renderer */
 
 static void draw_gutter(size_t row, int line_1based, int is_cur_line, int is_err_line) {
     uint8_t bg = is_err_line ? VGA_COLOR_RED : VGA_COLOR_BLACK;
@@ -863,7 +847,7 @@ static void draw_gutter(size_t row, int line_1based, int is_cur_line, int is_err
     draw_cell(0, row, is_err_line ? '!' : ' ',
               is_err_line ? VGA_COLOR_YELLOW : fg_num, bg);
 
-    /* Right-align up to 3 digits in cols 1..3 */
+    /* Right-align 3-digit line number */
     for (size_t c = 1; c <= 3; c++) {
         size_t pad = (nlen < 3) ? (3 - nlen) : 0;
         size_t idx = c - 1;
@@ -880,7 +864,7 @@ static void em_render(void) {
     get_cursor_line_col(&cur_l, &cur_c);
     int total_lines = count_total_lines();
 
-    /* Advance to scroll_line in buffer */
+    /* Seek to top visible line */
     size_t pos = 0;
     int line_idx = 0;
     while (pos < buf_len && line_idx < scroll_line) {
@@ -893,7 +877,7 @@ static void em_render(void) {
     for (size_t row = 0; row < EM_TEXT_ROWS; row++) {
         int cur_line_num = scroll_line + (int)row + 1;
         if (cur_line_num > total_lines) {
-            /* Past EOF row */
+            /* Draw empty tilde row */
             draw_cell(0, row, ' ', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
             draw_cell(1, row, ' ', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
             draw_cell(2, row, '~', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
@@ -932,38 +916,38 @@ static void em_render(void) {
         }
     }
 
-    /* --- Status Bar (Row 23) --- */
+    /* Render status bar */
     for (size_t col = 0; col < VGA_WIDTH; col++) {
         draw_cell(col, EM_STATUS_ROW, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLUE);
     }
 
-    char status[84];
+    char status[96];
     char num[16];
     status[0] = '\0';
-    strcat(status, mode == MODE_COMMAND ? "[CMD:" : "[");
-    strcat(status, ft_label(cur_file_type));
-    strcat(status, "] ");
-    if (is_dirty) strcat(status, "*");
+    strncat(status, mode == MODE_COMMAND ? "[CMD:" : "[", sizeof(status) - strlen(status) - 1);
+    strncat(status, ft_label(cur_file_type), sizeof(status) - strlen(status) - 1);
+    strncat(status, "] ", sizeof(status) - strlen(status) - 1);
+    if (is_dirty) strncat(status, "*", sizeof(status) - strlen(status) - 1);
     if (cur_filename) {
         size_t fl = strlen(cur_filename);
         const char *short_fn = (fl > 24) ? (cur_filename + fl - 24) : cur_filename;
-        strcat(status, short_fn);
+        strncat(status, short_fn, sizeof(status) - strlen(status) - 1);
     }
-    strcat(status, " | L");
-    itoa(cur_l + 1, num); strcat(status, num);
-    strcat(status, "/");
-    itoa(total_lines, num); strcat(status, num);
-    strcat(status, " C");
-    itoa(cur_c + 1, num); strcat(status, num);
-    strcat(status, " | ");
-    itoa((int)buf_len, num); strcat(status, num);
-    strcat(status, "B");
+    strncat(status, " | L", sizeof(status) - strlen(status) - 1);
+    itoa(cur_l + 1, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "/", sizeof(status) - strlen(status) - 1);
+    itoa(total_lines, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, " C", sizeof(status) - strlen(status) - 1);
+    itoa(cur_c + 1, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, " | ", sizeof(status) - strlen(status) - 1);
+    itoa((int)buf_len, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "B", sizeof(status) - strlen(status) - 1);
 
     for (size_t col = 0; status[col] && col < VGA_WIDTH - 14; col++) {
         draw_cell(col, EM_STATUS_ROW, status[col], VGA_COLOR_WHITE, VGA_COLOR_BLUE);
     }
 
-    /* Right-side status badge: ERR:N or OK */
+    /* Render right-side diagnostic badge */
     char badge[18];
     badge[0] = '\0';
     uint8_t b_fg = VGA_COLOR_LIGHT_GREEN;
@@ -988,7 +972,7 @@ static void em_render(void) {
         }
     }
 
-    /* --- Command / Diagnostic / Hint Bar (Row 24) --- */
+    /* Render bottom command bar */
     for (size_t col = 0; col < VGA_WIDTH; col++) {
         draw_cell(col, EM_CMD_ROW, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLACK);
     }
@@ -1004,12 +988,14 @@ static void em_render(void) {
         if (cur_err != NULL && msg_buf[0] == '\0') {
             char ebar[80];
             ebar[0] = '\0';
-            strcat(ebar, " ! Line ");
-            itoa(cur_l + 1, num); strcat(ebar, num);
-            strcat(ebar, " error: ");
+            strncat(ebar, " ! Line ", sizeof(ebar) - strlen(ebar) - 1);
+            itoa(cur_l + 1, num);
+            strncat(ebar, num, sizeof(ebar) - strlen(ebar) - 1);
+            strncat(ebar, " error: ", sizeof(ebar) - strlen(ebar) - 1);
             strncat(ebar, cur_err, sizeof(ebar) - strlen(ebar) - 1);
+            size_t elen = strlen(ebar);
             for (size_t col = 0; col < VGA_WIDTH; col++) {
-                char ch = (col < strlen(ebar)) ? ebar[col] : ' ';
+                char ch = (col < elen) ? ebar[col] : ' ';
                 draw_cell(col, EM_CMD_ROW, ch, VGA_COLOR_YELLOW, VGA_COLOR_RED);
             }
         } else if (msg_buf[0] != '\0') {
@@ -1036,9 +1022,7 @@ static void em_render(void) {
     }
 }
 
-/* ============================================================================
- * Editor Actions & Command Implementations
- * ============================================================================ */
+/* Editor actions and commands */
 
 static void set_msg(const char *m, int is_err) {
     strncpy(msg_buf, m, sizeof(msg_buf) - 1);
@@ -1061,12 +1045,12 @@ static int em_save(void) {
     is_dirty = 0;
     char num[16];
     msg_buf[0] = '\0';
-    strcat(msg_buf, "Saved ");
-    strcat(msg_buf, cur_filename);
-    strcat(msg_buf, " (");
+    strncat(msg_buf, "Saved ", sizeof(msg_buf) - strlen(msg_buf) - 1);
+    strncat(msg_buf, cur_filename, sizeof(msg_buf) - strlen(msg_buf) - 1);
+    strncat(msg_buf, " (", sizeof(msg_buf) - strlen(msg_buf) - 1);
     itoa((int)buf_len, num);
-    strcat(msg_buf, num);
-    strcat(msg_buf, " B)");
+    strncat(msg_buf, num, sizeof(msg_buf) - strlen(msg_buf) - 1);
+    strncat(msg_buf, " B)", sizeof(msg_buf) - strlen(msg_buf) - 1);
     msg_is_err = 0;
     return 0;
 }
@@ -1089,7 +1073,7 @@ static void em_jump_next_error(void) {
         }
     }
     goto_line_1based(live_diag.errors[chosen].line);
-    msg_buf[0] = '\0'; /* Let row 24 show the highlighted red error banner! */
+    msg_buf[0] = '\0'; /* Display row 24 error banner */
 }
 
 static void em_delete_current_line(void) {
@@ -1206,7 +1190,7 @@ static void em_build_or_run(int run_after) {
         return;
     }
 
-    /* Full screen compile + execute, then pause before returning to editor */
+    /* Run compiled binary on console */
     vga_clear();
     vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
     vga_puts("=== em: compasm build & run ===\n");
@@ -1277,7 +1261,7 @@ static int execute_em_command(void) {
         char ub[80];
         strcpy(ub, "Unknown command: ;");
         strncat(ub, cmd, sizeof(ub) - strlen(ub) - 1);
-        strcat(ub, " (try ;h)");
+        strncat(ub, " (try ;h)", sizeof(ub) - strlen(ub) - 1);
         set_msg(ub, 1);
     }
 
@@ -1286,9 +1270,7 @@ static int execute_em_command(void) {
     return 0;
 }
 
-/* ============================================================================
- * Cursor Movement & Text Editing
- * ============================================================================ */
+/* Cursor movement and text editing */
 
 static void em_move_left(void) {
     if (cursor_pos > 0) cursor_pos--;
@@ -1382,13 +1364,13 @@ static void em_insert_char(char c) {
 }
 
 static void em_insert_newline_autoindent(void) {
-    /* Measure leading spaces of current line */
+    /* Measure current line indentation */
     size_t lstart = cursor_pos;
     while (lstart > 0 && buffer[lstart - 1] != '\n') lstart--;
     size_t indent = 0;
     while (lstart + indent < cursor_pos && buffer[lstart + indent] == ' ') indent++;
 
-    /* Extra 4 spaces after ':' in Python or ASM label lines */
+    /* Indent deeper after trailing colon */
     int extra = 0;
     if ((cur_file_type == FT_PYTHON || cur_file_type == FT_ASM) && cursor_pos > lstart) {
         size_t p = cursor_pos;
@@ -1405,16 +1387,14 @@ static void em_insert_newline_autoindent(void) {
     refresh_diagnostics();
 }
 
-/* ============================================================================
- * System File Protection Dialog
- * ============================================================================ */
+/* System file confirmation dialog */
 
 int em_confirm_system_file(const char *filename) {
     if (!fs_is_system(filename)) {
         return 1;
     }
 
-    int selected = 1; /* Default to safe [ EXIT ] */
+    int selected = 1; /* Default selection to EXIT */
 
     while (1) {
         vga_clear();
@@ -1472,11 +1452,19 @@ int em_confirm_system_file(const char *filename) {
     }
 }
 
-/* ============================================================================
- * Main Editor Entry Point
- * ============================================================================ */
+/* Main editor entry point */
 
 void em_run(const char *filename) {
+    struct fs_file *f = fs_find(filename);
+    if (f && f->is_dir) {
+        vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
+        vga_puts("em: cannot edit directory: ");
+        vga_puts(filename);
+        vga_putchar('\n');
+        vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+        return;
+    }
+
     if (!em_confirm_system_file(filename)) {
         return;
     }
@@ -1494,7 +1482,7 @@ void em_run(const char *filename) {
 
     fs_log_change("VIEW", "root", filename);
 
-    struct fs_file *f = fs_find(filename);
+    f = fs_find(filename);
     if (f) {
         buf_len = f->size;
         if (buf_len >= EM_BUF_SIZE) buf_len = EM_BUF_SIZE - 1;
@@ -1508,7 +1496,7 @@ void em_run(const char *filename) {
     detect_file_type();
     refresh_diagnostics();
 
-    /* Auto-jump directly to first error line if file has compile/syntax errors! */
+    /* Auto-jump to first error line */
     if (live_diag.error_count > 0) {
         goto_line_1based(live_diag.errors[0].line);
     } else {

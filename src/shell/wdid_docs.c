@@ -67,7 +67,7 @@ static const struct wdid_entry wdid_doc_chain = {
     doc_chain_lines, sizeof(doc_chain_lines) / sizeof(doc_chain_lines[0])
 };
 
-/* Live background work tracer '| wrk' manual entry */
+/* Live tracer manual entry */
 static const char * const doc_wrk_lines[] = {
     "NAME",
     "  | wrk - Live background pipeline and kernel activity tracer",

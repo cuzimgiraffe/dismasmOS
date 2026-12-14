@@ -2,7 +2,7 @@
 #include "vga.h"
 #include "string.h"
 
-/* Live telemetry exported for the dismasmOS 'pr' hardware monitor */
+/* Shared telemetry for pr monitor */
 extern uint32_t last_io_lba;
 extern uint8_t  last_ata_status;
 
@@ -11,9 +11,7 @@ static struct ata_drive_info g_empty_drive;
 static int g_active_slot = -1;
 static int g_drive_count = 0;
 
-/* ----------------------------------------------------------------------------
- * 64-Bit Integer & Case-Insensitive String Helpers (Freestanding, no libc)
- * ---------------------------------------------------------------------------- */
+/* Convert uint64 to decimal string */
 static void ata_u64_to_str(uint64_t val, char *buf) {
     char tmp[24];
     int i = 0;
@@ -105,10 +103,7 @@ void ata_set_drive_tag(int slot, const char *tag) {
     g_drives[slot].tag[sizeof(g_drives[slot].tag) - 1] = '\0';
 }
 
-/* Classify drive media using Linux libata / udev rules:
- * 1. Virtual hypervisor signatures in model/serial -> ATA_MEDIA_VHD (VHD001..999)
- * 2. ATA8-ACS Word 217 == 0x0001 (non-rotating), Word 169 Bit 0 (TRIM), or SSD model -> ATA_MEDIA_SSD (SD001..999)
- * 3. Rotational RPM (Word 217 >= 0x0401) or physical magnetic disk -> ATA_MEDIA_HDD (HD001..999) */
+/* Classify drive media type */
 static uint8_t ata_classify_media(const uint16_t *identify, const char *model, const char *serial) {
     static const char * const virt_vendors[] = {
         "QEMU", "VBOX", "VIRTUALBOX", "VMWARE", "VIRTUAL",
@@ -141,7 +136,7 @@ static uint8_t ata_classify_media(const uint16_t *identify, const char *model, c
     return ATA_MEDIA_HDD;
 }
 
-/* 400ns ATA delay by reading the channel's Alternate Status register 4 times */
+/* Delay 400ns via alternate status */
 static inline void ata_delay_400ns(uint16_t ctrl_base) {
     (void)inb(ctrl_base);
     (void)inb(ctrl_base);
@@ -149,7 +144,7 @@ static inline void ata_delay_400ns(uint16_t ctrl_base) {
     (void)inb(ctrl_base);
 }
 
-/* Poll until BSY (Bit 7) clears */
+/* Poll until BSY bit clears */
 static int ata_poll_not_busy(uint16_t io_base, uint32_t timeout) {
     while (timeout--) {
         uint8_t st = inb(io_base + ATA_REG_STATUS);
@@ -164,7 +159,7 @@ static int ata_poll_not_busy(uint16_t io_base, uint32_t timeout) {
     return -1;
 }
 
-/* Poll until BSY=0 and DRQ=1 (with no ERR or DF) */
+/* Poll until DRQ is ready */
 static int ata_poll_drq(uint16_t io_base, uint32_t timeout) {
     while (timeout--) {
         uint8_t st = inb(io_base + ATA_REG_STATUS);
@@ -185,7 +180,7 @@ static int ata_poll_drq(uint16_t io_base, uint32_t timeout) {
     return -1;
 }
 
-/* Extract and trim big-endian word string from ATA IDENTIFY block */
+/* Extract trimmed ATA IDENTIFY string */
 static void ata_extract_string(const uint16_t *identify, int start_word, int word_count, char *out) {
     int pos = 0;
     for (int i = 0; i < word_count; i++) {
@@ -213,7 +208,7 @@ static void ata_extract_string(const uint16_t *identify, int start_word, int wor
     }
 }
 
-/* Probe a single ATA channel/drive slot (0..3) via ATA IDENTIFY (0xEC) */
+/* Probe single ATA drive slot */
 static int ata_probe_single_slot(int slot, uint16_t io_base, uint16_t ctrl_base, uint8_t is_slave) {
     uint16_t identify[256];
     struct ata_drive_info *drv = &g_drives[slot];
@@ -224,7 +219,7 @@ static int ata_probe_single_slot(int slot, uint16_t io_base, uint16_t ctrl_base,
     drv->ctrl_base = ctrl_base;
     drv->is_slave  = is_slave;
 
-    /* Select Master (0xA0) or Slave (0xB0) and disable IRQ (pure PIO polling) */
+    /* Select drive and mask IRQs */
     outb(io_base + ATA_REG_DRV_HEAD, (uint8_t)(0xA0U | ((is_slave & 1U) << 4)));
     ata_delay_400ns(ctrl_base);
     outb(ctrl_base, ATA_CTL_NIEN);
@@ -235,20 +230,20 @@ static int ata_probe_single_slot(int slot, uint16_t io_base, uint16_t ctrl_base,
         return -1;
     }
 
-    /* Zero LBA and sector count registers per ATA IDENTIFY specification */
+    /* Zero LBA and count registers */
     outb(io_base + ATA_REG_SECCOUNT, 0x00);
     outb(io_base + ATA_REG_LBA_LO,   0x00);
     outb(io_base + ATA_REG_LBA_MID,  0x00);
     outb(io_base + ATA_REG_LBA_HI,   0x00);
 
-    /* Send ATA IDENTIFY (0xEC) */
+    /* Send ATA IDENTIFY command */
     outb(io_base + ATA_REG_COMMAND, ATA_CMD_IDENTIFY);
     ata_delay_400ns(ctrl_base);
 
     uint8_t status = inb(io_base + ATA_REG_STATUS);
     last_ata_status = status;
     if (status == 0x00 || status == 0xFF) {
-        return -1; /* No device attached on this slot */
+        return -1;
     }
 
     if (ata_poll_not_busy(io_base, 1000000) != 0) {
@@ -260,8 +255,8 @@ static int ata_probe_single_slot(int slot, uint16_t io_base, uint16_t ctrl_base,
     status = inb(io_base + ATA_REG_STATUS);
     last_ata_status = status;
 
+    /* Reject ATAPI or faulted devices */
     if (lba_mid != 0x00 || lba_hi != 0x00 || (status & (ATA_SR_ERR | ATA_SR_DF))) {
-        /* E.g. ATAPI optical CD-ROM (0x14 / 0xEB) rather than writable ATA disk */
         return -1;
     }
 
@@ -287,13 +282,14 @@ static int ata_probe_single_slot(int slot, uint16_t io_base, uint16_t ctrl_base,
                        | ((uint64_t)identify[102] << 32)
                        | ((uint64_t)identify[103] << 48);
 
+    /* Trust LBA48 only if advertised */
     if ((identify[83] & (1U << 10)) && sectors48 > 0) {
         drv->lba48_supported = 1;
         drv->total_sectors   = sectors48;
     } else {
         uint64_t sectors28 = ((uint64_t)identify[61] << 16) | (uint64_t)identify[60];
-        drv->lba48_supported = (sectors48 > 0) ? 1 : 0;
-        drv->total_sectors   = (sectors48 > 0) ? sectors48 : sectors28;
+        drv->lba48_supported = 0;
+        drv->total_sectors   = sectors28;
     }
 
     if (drv->total_sectors == 0) {
@@ -317,19 +313,17 @@ static void ata_print_no_disk_warning(void) {
     vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
 }
 
-/* ============================================================================
- * 1. storage_init(): Multi-Channel ATA Bus Scan & Hardware Media Tagging
- * ============================================================================ */
+/* Scan all four ATA slots */
 int storage_init(void) {
     static const struct {
         uint16_t io;
         uint16_t ctrl;
         uint8_t  slave;
     } bus_map[ATA_MAX_DRIVES] = {
-        { ATA_PRIMARY_IO,   ATA_PRIMARY_CTRL,   0 }, /* Slot 0: Primary Master   */
-        { ATA_PRIMARY_IO,   ATA_PRIMARY_CTRL,   1 }, /* Slot 1: Primary Slave    */
-        { ATA_SECONDARY_IO, ATA_SECONDARY_CTRL, 0 }, /* Slot 2: Secondary Master */
-        { ATA_SECONDARY_IO, ATA_SECONDARY_CTRL, 1 }  /* Slot 3: Secondary Slave  */
+        { ATA_PRIMARY_IO,   ATA_PRIMARY_CTRL,   0 },
+        { ATA_PRIMARY_IO,   ATA_PRIMARY_CTRL,   1 },
+        { ATA_SECONDARY_IO, ATA_SECONDARY_CTRL, 0 },
+        { ATA_SECONDARY_IO, ATA_SECONDARY_CTRL, 1 }
     };
 
     memset(g_drives, 0, sizeof(g_drives));
@@ -345,13 +339,12 @@ int storage_init(void) {
         if (ata_probe_single_slot(s, bus_map[s].io, bus_map[s].ctrl, bus_map[s].slave) == 0) {
             struct ata_drive_info *drv = &g_drives[s];
 
-            /* Assign Linux-style /dev/sdX block node in discovery order */
+            /* Assign Linux /dev/sdX device name */
             strcpy(drv->dev_name, "/dev/sd");
             drv->dev_name[7] = (char)('a' + g_drive_count);
             drv->dev_name[8] = '\0';
 
-            /* Assign provisional hardware media tag (001-999); ntfs_automount()
-             * reconciles any persisted on-disk LABEL tags across boots. */
+            /* Assign provisional hardware media tag */
             int idx = 1;
             if (drv->media_type == ATA_MEDIA_VHD) {
                 idx = ++vhd_seq;
@@ -445,9 +438,7 @@ const struct ata_drive_info *ata_get_drive_by_slot(int slot) {
     return &g_drives[slot];
 }
 
-/* ============================================================================
- * 2. LBA48 / LBA28 PIO Sector Read (Slot-Aware)
- * ============================================================================ */
+/* Read sectors via ATA PIO */
 int ata_read_sectors_slot(int slot, uint64_t lba, uint32_t count, void *buffer) {
     if (slot < 0 || slot >= ATA_MAX_DRIVES || !g_drives[slot].present || buffer == NULL) {
         return -1;
@@ -458,6 +449,9 @@ int ata_read_sectors_slot(int slot, uint64_t lba, uint32_t count, void *buffer) 
 
     const struct ata_drive_info *drv = &g_drives[slot];
     if (lba >= drv->total_sectors || (uint64_t)count > (drv->total_sectors - lba)) {
+        return -1;
+    }
+    if (!drv->lba48_supported && (lba + (uint64_t)count) > 0x10000000ULL) {
         return -1;
     }
 
@@ -530,9 +524,7 @@ int ata_read_sectors_slot(int slot, uint64_t lba, uint32_t count, void *buffer) 
     return 0;
 }
 
-/* ============================================================================
- * 3. ATA FLUSH CACHE EXT (0xEA): Flush Hardware Write Buffer to Non-Volatile Media
- * ============================================================================ */
+/* Flush ATA hardware write cache */
 int ata_flush_cache_slot(int slot) {
     if (slot < 0 || slot >= ATA_MAX_DRIVES || !g_drives[slot].present) {
         return -1;
@@ -571,9 +563,7 @@ int ata_flush_cache_slot(int slot) {
     return 0;
 }
 
-/* ============================================================================
- * 4. LBA48 / LBA28 PIO Sector Write + Hardware Cache Flush (Slot-Aware)
- * ============================================================================ */
+/* Write sectors via ATA PIO */
 int ata_write_sectors_slot(int slot, uint64_t lba, uint32_t count, const void *buffer) {
     if (slot < 0 || slot >= ATA_MAX_DRIVES || !g_drives[slot].present || buffer == NULL) {
         return -1;
@@ -584,6 +574,9 @@ int ata_write_sectors_slot(int slot, uint64_t lba, uint32_t count, const void *b
 
     const struct ata_drive_info *drv = &g_drives[slot];
     if (lba >= drv->total_sectors || (uint64_t)count > (drv->total_sectors - lba)) {
+        return -1;
+    }
+    if (!drv->lba48_supported && (lba + (uint64_t)count) > 0x10000000ULL) {
         return -1;
     }
 
@@ -648,6 +641,9 @@ int ata_write_sectors_slot(int slot, uint64_t lba, uint32_t count, const void *b
             }
 
             if (ata_poll_not_busy(io, 2000000) != 0) {
+                return -1;
+            }
+            if (last_ata_status & (ATA_SR_ERR | ATA_SR_DF)) {
                 return -1;
             }
         }

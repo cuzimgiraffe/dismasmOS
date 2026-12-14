@@ -104,7 +104,7 @@ void fs_resolve_path(const char *cwd, const char *path, char *out_path) {
         }
     }
 
-    /* Tokenize components and resolve . and .. */
+    /* Normalize path components */
     char *comps[16];
     int comp_count = 0;
     char *p = temp;
@@ -173,6 +173,7 @@ struct fs_file *fs_find(const char *path) {
 }
 
 int fs_is_dir(const char *path) {
+    if (!path) return 0;
     if (strcmp(path, "/") == 0) {
         return 1;
     }
@@ -182,7 +183,8 @@ int fs_is_dir(const char *path) {
 
 int fs_is_system(const char *path) {
     if (!path) return 0;
-    if (strncmp(path, "/boot", 5) == 0 || strncmp(path, "/krnl", 5) == 0) {
+    if (strcmp(path, "/boot") == 0 || strncmp(path, "/boot/", 6) == 0 ||
+        strcmp(path, "/krnl") == 0 || strncmp(path, "/krnl/", 6) == 0) {
         return 1;
     }
     struct fs_file *f = fs_find(path);
@@ -190,7 +192,7 @@ int fs_is_system(const char *path) {
 }
 
 int fs_mkdir(const char *path) {
-    if (fs_find(path) != NULL || strcmp(path, "/") == 0) {
+    if (!path || path[0] == '\0' || fs_find(path) != NULL || strcmp(path, "/") == 0) {
         return -1;
     }
     struct fs_file *f = fs_find_slot();
@@ -201,7 +203,8 @@ int fs_mkdir(const char *path) {
     f->is_dir = 1;
     f->size = 0;
     f->data[0] = '\0';
-    if (strncmp(path, "/boot", 5) == 0 || strncmp(path, "/krnl", 5) == 0) {
+    if (strcmp(path, "/boot") == 0 || strncmp(path, "/boot/", 6) == 0 ||
+        strcmp(path, "/krnl") == 0 || strncmp(path, "/krnl/", 6) == 0) {
         f->is_system = 1;
     } else {
         f->is_system = 0;
@@ -213,7 +216,7 @@ int fs_mkdir(const char *path) {
 }
 
 int fs_create(const char *path) {
-    if (fs_find(path) != NULL) {
+    if (!path || path[0] == '\0' || fs_find(path) != NULL) {
         return -1;
     }
     if (!g_syncing_ntfs && ntfs_is_mounted() && strncmp(path, "/ntfs/", 6) == 0) {
@@ -235,7 +238,7 @@ int fs_create(const char *path) {
     f->is_dir = 0;
     f->size = 0;
     f->data[0] = '\0';
-    if (strncmp(path, "/boot", 5) == 0 || strncmp(path, "/krnl", 5) == 0) {
+    if (strncmp(path, "/boot/", 6) == 0 || strncmp(path, "/krnl/", 6) == 0) {
         f->is_system = 1;
     } else {
         f->is_system = 0;
@@ -247,6 +250,9 @@ int fs_create(const char *path) {
 }
 
 int fs_write(const char *path, const char *data, size_t size) {
+    if (!path || (!data && size > 0)) {
+        return -1;
+    }
     struct fs_file *file = fs_find(path);
     if (!file || file->is_dir) {
         return -1;
@@ -274,13 +280,27 @@ int fs_write(const char *path, const char *data, size_t size) {
     return 0;
 }
 
+/* Delete file or empty directory */
 int fs_delete(const char *path) {
     struct fs_file *file = fs_find(path);
     if (!file) {
         return -1;
     }
+    if (file->is_dir) {
+        /* Reject deleting non-empty directory */
+        size_t plen = strlen(path);
+        for (size_t i = 0; i < FS_MAX_FILES; i++) {
+            if (files[i].used && &files[i] != file &&
+                strncmp(files[i].path, path, plen) == 0 &&
+                files[i].path[plen] == '/') {
+                return -1;
+            }
+        }
+    }
     wrk_kv("VFS", "unlinked node", path);
     file->used = 0;
+    file->is_dir = 0;
+    file->is_system = 0;
     file->path[0] = '\0';
     file->data[0] = '\0';
     file->size = 0;
@@ -516,7 +536,7 @@ void fs_init(void) {
     const char *fstab = "# <file system> <mount point> <type> <options>\nramfs           /             ramfs  rw,relatime 0 0\n";
     fs_write("/etc/fstab", fstab, strlen(fstab));
 
-    /* Starter workspace samples in /home */
+    /* Seed /home demo files */
     fs_create("/home/hello.asm");
     const char *hello_asm =
         "; dismasmOS x86_64 Assembly Demo\n"
@@ -608,7 +628,7 @@ void fs_mount_ntfs(void) {
     } else {
         const struct ntfs_volume_info *vinfo = ntfs_get_volume_info();
         const struct ata_drive_info *drv = ata_get_drive_info();
-        const char *tag = (vinfo && vinfo->volume_label[0]) ? vinfo->volume_label : drv->tag;
+        const char *tag = (vinfo && vinfo->volume_label[0]) ? vinfo->volume_label : (drv ? drv->tag : "DISK");
 
         fstab_disk[0] = '\0';
         strcat(fstab_disk, "# /etc/fstab: static file system information (Linux UUID/LABEL persistence)\n");

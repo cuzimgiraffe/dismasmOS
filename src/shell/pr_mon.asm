@@ -1,19 +1,4 @@
-; ==============================================================================
-; dismasmOS - Dynamic Live Hardware Monitoring Command ('pr')
-; ==============================================================================
-; Specification:
-; - Continuous refresh loop until ESC (0x01) or 'q' (0x10)
-;   polled directly via PS/2 ports 0x60 (Data) and 0x64 (Status)
-; - Direct writes to VGA text buffer (0xB8000) -> flicker-free, zero string overhead
-; - Live dynamic hardware telemetry:
-;   * RTC clock read live from CMOS ports 0x70/0x71 with BCD conversion
-;   * PIT ticks and TSC delta for cycle/runtime measurement (rdtsc, PIT 0x40)
-;   * Register snapshots & live control registers (EAX, EBX, ESP, CR0, CR3, EFLAGS)
-;   * ATA status register (port 0x1F7: BSY, DRDY, ERR) and last I/O LBA sector
-;   * Last raw keyboard scancode (port 0x60)
-; - Cycle- and memory-optimized (stosw, lodsb, rep stosw, minimal branches)
-; - Automatic support for ELF32 (x86 32-bit) and ELF64 (x86_64)
-; ==============================================================================
+; Live bare-metal hardware monitor
 
 %ifidn __OUTPUT_FORMAT__, elf32
     [BITS 32]
@@ -42,18 +27,18 @@ VGA_BASE            equ 0xB8000
 VGA_COLS            equ 80
 VGA_ROWS            equ 25
 
-; Color attributes (background | foreground)
-ATTR_HEADER         equ 0x1F    ; White on Blue
-ATTR_DIVIDER        equ 0x03    ; Cyan on Black
-ATTR_LABEL          equ 0x0B    ; Light Cyan on Black
-ATTR_TEXT           equ 0x07    ; Light Grey on Black
-ATTR_VAL_WHITE      equ 0x0F    ; Bright White
-ATTR_VAL_YELLOW     equ 0x0E    ; Yellow
-ATTR_VAL_GREEN      equ 0x0A    ; Light Green
-ATTR_VAL_RED        equ 0x0C    ; Light Red
-ATTR_FOOTER         equ 0x2F    ; White on Green
+; VGA color attribute constants
+ATTR_HEADER         equ 0x1F
+ATTR_DIVIDER        equ 0x03
+ATTR_LABEL          equ 0x0B
+ATTR_TEXT           equ 0x07
+ATTR_VAL_WHITE      equ 0x0F
+ATTR_VAL_YELLOW     equ 0x0E
+ATTR_VAL_GREEN      equ 0x0A
+ATTR_VAL_RED        equ 0x0C
+ATTR_FOOTER         equ 0x2F
 
-; Hardware ports
+; Legacy hardware I/O ports
 PORT_KBD_DATA       equ 0x60
 PORT_KBD_STATUS     equ 0x64
 PORT_RTC_INDEX      equ 0x70
@@ -66,7 +51,7 @@ section .bss
 align 16
 global prev_tsc_low
 
-; Static BSS variables (zero heap usage!)
+; Static monitor telemetry variables
 prev_tsc_low:       resd 1
 snap_eax:           resd 1
 snap_ebx:           resd 1
@@ -78,7 +63,6 @@ snap_pit:           resw 1
 last_scancode_pr:   resb 1
 status_64_pr:       resb 1
 
-; External BSS variables from ATA filesystem module
 extern last_io_lba
 extern last_ata_status
 
@@ -86,19 +70,14 @@ section .data
 align 4
 str_banner:
     db " [dismasmOS] BARE-METAL LIVE HARDWARE MONITOR ('pr') | [ESC] / [q] Quit ", 0
-str_div:
-    times 80 db 0xCD
-    db 0
 str_sec_rtc:
     db " [CMOS RTC]      Current Time: ", 0
 str_rtc_note:
-    db " (Ports 0x70/0x71, BCD-decoded)", 0
+    db " (Ports 0x70/0x71, live RTC)", 0
 str_sec_cpu:
     db " [CPU TIMING]    TSC Counter:  0x", 0
 str_sec_delta:
     db "  Delta/Frame: 0x", 0
-str_sec_pit:
-    db "  PIT-Ch0: 0x", 0
 str_sec_reg1:
     db " [CPU REGISTERS] EAX: 0x", 0
 str_sec_reg2:
@@ -134,7 +113,7 @@ str_info_1:
 str_info_2:
     db " * Cycle-optimized string instructions: stosw, lodsb, rep stosw", 0
 str_info_3:
-    db " * Live CMOS RTC clock with UIP synchronization and hardware BCD decode", 0
+    db " * Live CMOS RTC clock with UIP sync and BCD/binary decode", 0
 str_info_4:
     db " * High-precision cycle timing via CPU RDTSC and PIT Counter Ch0", 0
 str_info_5:
@@ -148,11 +127,7 @@ global pr_monitor_loop
 extern vga_clear
 extern vga_update_cursor
 
-; ==============================================================================
-; pr_monitor_loop:
-; Main entry point of the dynamic 'pr' live hardware monitor.
-; Runs a continuous refresh loop until ESC or 'q' is pressed.
-; ==============================================================================
+; Run live hardware monitor loop
 pr_monitor_loop:
 %ifidn __OUTPUT_FORMAT__, elf32
     push ebx
@@ -166,14 +141,15 @@ pr_monitor_loop:
     push r13
     push r14
     push r15
+    sub rsp, 8                  ; Align stack to 16 bytes
 %endif
 
-    ; 1. Save initial register snapshots (EAX, EBX, ESP)
+    ; Capture initial register snapshot
     mov [snap_eax], eax
     mov [snap_ebx], ebx
     mov [snap_esp], esp
 
-    ; Move cursor to top-left corner
+    ; Reset hardware cursor to origin
 %ifidn __OUTPUT_FORMAT__, elf32
     push 0
     push 0
@@ -185,86 +161,101 @@ pr_monitor_loop:
     call vga_update_cursor
 %endif
 
-    ; 2. Render static layout directly into VGA buffer (0xB8000)
+    ; Draw static monitor frame
     call render_static_layout
 
-    ; 3. Capture initial TSC baseline
+    ; Capture initial TSC baseline
     rdtsc
     mov [prev_tsc_low], eax
 
-    ; 4. Drain PS/2 keyboard output buffer before entering live loop
+    ; Drain pending PS/2 bytes
+    mov ecx, 64
 .drain_kbd_init:
     in al, PORT_KBD_STATUS
     test al, 0x01
     jz .kbd_ready
     in al, PORT_KBD_DATA
-    jmp .drain_kbd_init
+    dec ecx
+    jnz .drain_kbd_init
 .kbd_ready:
 
-    ; Temporarily mask interrupts during bare-metal live hardware polling
+    ; Mask interrupts during raw polling
     cli
 
-; ==============================================================================
-; LIVE LOOP (Continuous flicker-free refresh)
-; ==============================================================================
 .live_loop:
-
-    ; --------------------------------------------------------------------------
-    ; A. Keyboard polling via port 0x64 and port 0x60
-    ; --------------------------------------------------------------------------
+    ; Poll PS/2 controller status
     in al, PORT_KBD_STATUS
     mov [status_64_pr], al
-    test al, 0x01               ; Bit 0 = Output Buffer Full?
+    test al, 0x01
     jz .no_key_pressed
 
-    ; Read scancode from port 0x60
+    ; Ignore auxiliary mouse bytes
+    mov bl, al
     in al, PORT_KBD_DATA
+    test bl, 0x20
+    jnz .no_key_pressed
+
     mov [last_scancode_pr], al
 
-    ; Check exit keys:
-    ; 0x01 = ESC (Make Code)
+    ; Exit on ESC or 'q'
     cmp al, 0x01
     je .exit_monitor
-    ; 0x10 = 'q' (Make Code in Set 1)
     cmp al, 0x10
     je .exit_monitor
 
 .no_key_pressed:
-
-    ; --------------------------------------------------------------------------
-    ; B. Live RTC clock from CMOS ports 0x70/0x71 (with BCD conversion)
-    ; --------------------------------------------------------------------------
-    ; Wait while UIP (Update In Progress, bit 7 of register 0x0A) is set
+    ; Wait for RTC UIP clear
+    mov ecx, 100000
 .wait_uip:
     mov al, 0x0A
     out PORT_RTC_INDEX, al
     in al, PORT_RTC_DATA
     test al, 0x80
+    jz .uip_ready
+    dec ecx
     jnz .wait_uip
+.uip_ready:
 
-    ; Read Hours (register 0x04)
+    ; Read CMOS status B mode
+    mov al, 0x0B
+    out PORT_RTC_INDEX, al
+    in al, PORT_RTC_DATA
+    mov bh, al
+
+    ; Read hours, minutes, seconds
     mov al, 0x04
     out PORT_RTC_INDEX, al
     in al, PORT_RTC_DATA
-    mov cl, al                  ; CL = Hours
+    mov cl, al
 
-    ; Read Minutes (register 0x02)
     mov al, 0x02
     out PORT_RTC_INDEX, al
     in al, PORT_RTC_DATA
-    mov ch, al                  ; CH = Minutes
+    mov ch, al
 
-    ; Read Seconds (register 0x00)
     mov al, 0x00
     out PORT_RTC_INDEX, al
     in al, PORT_RTC_DATA
-    mov dl, al                  ; DL = Seconds
+    mov dl, al
 
-    ; Write live RTC to VGA text buffer at Row 2, Column 33
+    ; Convert binary RTC to BCD
+    test bh, 0x04
+    jz .rtc_is_bcd
+    mov al, cl
+    call bin_to_bcd
+    mov cl, al
+    mov al, ch
+    call bin_to_bcd
+    mov ch, al
+    mov al, dl
+    call bin_to_bcd
+    mov dl, al
+.rtc_is_bcd:
+
+    ; Render HH:MM:SS at row 2
     mov REG_DI, VGA_BASE + (2 * 80 + 33) * 2
     mov ah, ATTR_VAL_YELLOW
 
-    ; Hours BCD -> ASCII
     mov al, cl
     shr al, 4
     add al, '0'
@@ -274,11 +265,9 @@ pr_monitor_loop:
     add al, '0'
     stosw
 
-    ; Colon
     mov al, ':'
     stosw
 
-    ; Minutes BCD -> ASCII
     mov al, ch
     shr al, 4
     add al, '0'
@@ -288,11 +277,9 @@ pr_monitor_loop:
     add al, '0'
     stosw
 
-    ; Colon
     mov al, ':'
     stosw
 
-    ; Seconds BCD -> ASCII
     mov al, dl
     shr al, 4
     add al, '0'
@@ -302,45 +289,38 @@ pr_monitor_loop:
     add al, '0'
     stosw
 
-    ; --------------------------------------------------------------------------
-    ; C. PIT ticks and TSC delta for cycle/runtime measurement
-    ; --------------------------------------------------------------------------
-    ; Latch and read PIT Channel 0 counter live
-    mov al, 0x00                ; Latch Counter 0
+    ; Latch PIT channel 0 counter
+    mov al, 0x00
     out PORT_PIT_CMD, al
-    in al, PORT_PIT_CH0         ; Low byte
+    in al, PORT_PIT_CH0
     mov bl, al
-    in al, PORT_PIT_CH0         ; High byte
+    in al, PORT_PIT_CH0
     mov bh, al
     mov [snap_pit], bx
 
-    ; Execute RDTSC: returns 64-bit cycle counter in EDX:EAX
+    ; Sample 64-bit CPU TSC delta
     rdtsc
-    mov ecx, eax                ; Current TSC low
+    mov ecx, eax
     mov ebx, eax
-    sub ebx, [prev_tsc_low]     ; Delta = Current - Previous
+    sub ebx, [prev_tsc_low]
     mov [prev_tsc_low], ecx
 
-    ; Write 64-bit TSC to VGA: Row 3, Column 35
+    ; Render 64-bit TSC and delta
     mov REG_DI, VGA_BASE + (3 * 80 + 35) * 2
     push REG_CX
     mov ch, ATTR_VAL_WHITE
-    mov eax, edx                ; TSC high 32 bits
+    mov eax, edx
     call write_hex32_vga
-    pop REG_AX                  ; TSC low 32 bits
+    pop REG_AX
     mov ch, ATTR_VAL_WHITE
     call write_hex32_vga
 
-    ; Write TSC delta to VGA: Row 3, Column 68
-    mov REG_DI, VGA_BASE + (3 * 80 + 68) * 2
+    mov REG_DI, VGA_BASE + (3 * 80 + 70) * 2
     mov ch, ATTR_VAL_GREEN
-    mov eax, ebx                ; Delta
+    mov eax, ebx
     call write_hex32_vga
 
-    ; --------------------------------------------------------------------------
-    ; D. Current register values (EAX, EBX, ESP, CR0, CR3, EFLAGS)
-    ; --------------------------------------------------------------------------
-    ; Read live control registers and flags
+    ; Read live CR0, CR3, FLAGS
 %ifidn __OUTPUT_FORMAT__, elf32
     mov eax, cr0
     mov [snap_cr0], eax
@@ -359,7 +339,7 @@ pr_monitor_loop:
     mov [snap_eflags], eax
 %endif
 
-    ; Row 5: EAX (Col 26), EBX (Col 45), ESP (Col 64)
+    ; Render CPU registers row 5
     mov REG_DI, VGA_BASE + (5 * 80 + 26) * 2
     mov ch, ATTR_VAL_WHITE
     mov eax, [snap_eax]
@@ -375,7 +355,7 @@ pr_monitor_loop:
     mov eax, [snap_esp]
     call write_hex32_vga
 
-    ; Row 6: CR0 (Col 26), CR3 (Col 45), EFLAGS (Col 64)
+    ; Render control registers row 6
     mov REG_DI, VGA_BASE + (6 * 80 + 26) * 2
     mov ch, ATTR_VAL_YELLOW
     mov eax, [snap_cr0]
@@ -391,23 +371,19 @@ pr_monitor_loop:
     mov eax, [snap_eflags]
     call write_hex32_vga
 
-    ; --------------------------------------------------------------------------
-    ; E. ATA status register (BSY, DRDY, ERR) and last I/O sector
-    ; --------------------------------------------------------------------------
-    ; Read port 0x1F7 live
+    ; Poll ATA primary status register
     mov dx, PORT_ATA_STATUS
     in al, dx
     mov [last_ata_status], al
-    mov cl, al                  ; CL = ATA status byte
+    mov cl, al
 
-    ; Write status hex byte at Row 8, Column 35
-    mov REG_DI, VGA_BASE + (8 * 80 + 35) * 2
+    mov REG_DI, VGA_BASE + (8 * 80 + 37) * 2
     mov ch, ATTR_VAL_WHITE
     mov al, cl
     call write_hex8_vga
 
-    ; BSY (bit 7): Row 8, Column 44
-    mov REG_DI, VGA_BASE + (8 * 80 + 44) * 2
+    ; Render BSY flag at col 45
+    mov REG_DI, VGA_BASE + (8 * 80 + 45) * 2
     test cl, 0x80
     jz .bsy_0
     mov ax, (ATTR_VAL_RED << 8) | '1'
@@ -417,7 +393,7 @@ pr_monitor_loop:
 .bsy_put:
     stosw
 
-    ; DRDY (bit 6): Row 8, Column 52
+    ; Render DRDY flag at col 52
     mov REG_DI, VGA_BASE + (8 * 80 + 52) * 2
     test cl, 0x40
     jz .drdy_0
@@ -428,8 +404,8 @@ pr_monitor_loop:
 .drdy_put:
     stosw
 
-    ; ERR (bit 0): Row 8, Column 59
-    mov REG_DI, VGA_BASE + (8 * 80 + 59) * 2
+    ; Render ERR flag at col 58
+    mov REG_DI, VGA_BASE + (8 * 80 + 58) * 2
     test cl, 0x01
     jz .err_0
     mov ax, (ATTR_VAL_RED << 8) | '1'
@@ -439,47 +415,35 @@ pr_monitor_loop:
 .err_put:
     stosw
 
-    ; Last LBA28 sector: Row 9, Column 45
+    ; Render last ATA LBA sector
     mov REG_DI, VGA_BASE + (9 * 80 + 45) * 2
     mov ch, ATTR_VAL_WHITE
     mov eax, [last_io_lba]
     call write_hex32_vga
 
-    ; --------------------------------------------------------------------------
-    ; F. Last raw keyboard scancode (port 0x60) and status (port 0x64)
-    ; --------------------------------------------------------------------------
-    ; Scancode: Row 11, Column 41
+    ; Render keyboard scancode and status
     mov REG_DI, VGA_BASE + (11 * 80 + 41) * 2
     mov ch, ATTR_VAL_YELLOW
     mov al, [last_scancode_pr]
     call write_hex8_vga
 
-    ; Status 0x64: Row 11, Column 65
-    mov REG_DI, VGA_BASE + (11 * 80 + 65) * 2
+    mov REG_DI, VGA_BASE + (11 * 80 + 67) * 2
     mov ch, ATTR_VAL_WHITE
     mov al, [status_64_pr]
     call write_hex8_vga
 
-    ; --------------------------------------------------------------------------
-    ; G. Short spin delay for smooth 30-60 Hz refresh cadence
-    ; --------------------------------------------------------------------------
+    ; Short pause between refreshes
     mov ecx, 150000
 .delay_spin:
     pause
     dec ecx
     jnz .delay_spin
 
-    ; Next iteration
     jmp .live_loop
 
-; ==============================================================================
-; Exit live monitor on ESC or 'q'
-; ==============================================================================
+; Restore interrupts and clear screen
 .exit_monitor:
-    ; Re-enable interrupts
     sti
-
-    ; Clear screen and reset cursor
     call vga_clear
 %ifidn __OUTPUT_FORMAT__, elf32
     push 0
@@ -494,6 +458,7 @@ pr_monitor_loop:
     xor edi, edi
     xor esi, esi
     call vga_update_cursor
+    add rsp, 8
     pop r15
     pop r14
     pop r13
@@ -503,20 +468,26 @@ pr_monitor_loop:
 %endif
     ret
 
-; ==============================================================================
-; render_static_layout:
-; Writes the static UI grid once directly into VGA memory (0xB8000).
-; Uses rep stosw and lodsb for peak throughput.
-; ==============================================================================
+; Convert binary byte 0..99 to BCD
+bin_to_bcd:
+    push REG_BX
+    movzx eax, al
+    mov bl, 10
+    div bl
+    shl al, 4
+    or al, ah
+    pop REG_BX
+    ret
+
+; Draw static monitor grid once
 render_static_layout:
-    ; 1. Clear entire screen to black
     mov REG_DI, VGA_BASE
     mov ax, (ATTR_TEXT << 8) | ' '
     mov ecx, VGA_COLS * VGA_ROWS
     cld
     rep stosw
 
-    ; 2. Row 0: Title banner (White on Blue)
+    ; Top title banner
     mov REG_DI, VGA_BASE
     mov ax, (ATTR_HEADER << 8) | ' '
     mov ecx, VGA_COLS
@@ -526,7 +497,7 @@ render_static_layout:
     lea REG_SI, [str_banner]
     call blit_str_vga
 
-    ; 3. Divider lines: Rows 1, 4, 7, 10, 12
+    ; Horizontal divider bars
     mov REG_DI, VGA_BASE + (1 * 80 * 2)
     call blit_divider_line
     mov REG_DI, VGA_BASE + (4 * 80 * 2)
@@ -538,7 +509,7 @@ render_static_layout:
     mov REG_DI, VGA_BASE + (12 * 80 * 2)
     call blit_divider_line
 
-    ; 4. Row 2: RTC
+    ; RTC labels
     mov REG_DI, VGA_BASE + (2 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_rtc]
@@ -548,7 +519,7 @@ render_static_layout:
     lea REG_SI, [str_rtc_note]
     call blit_str_vga
 
-    ; 5. Row 3: CPU Timing & TSC
+    ; CPU timing labels
     mov REG_DI, VGA_BASE + (3 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_cpu]
@@ -558,7 +529,7 @@ render_static_layout:
     lea REG_SI, [str_sec_delta]
     call blit_str_vga
 
-    ; 6. Row 5: CPU Registers
+    ; Register row labels
     mov REG_DI, VGA_BASE + (5 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_reg1]
@@ -572,7 +543,7 @@ render_static_layout:
     lea REG_SI, [str_sec_reg3]
     call blit_str_vga
 
-    ; 7. Row 6: Control Registers & Flags
+    ; Control register labels
     mov REG_DI, VGA_BASE + (6 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_ctrl1]
@@ -586,7 +557,7 @@ render_static_layout:
     lea REG_SI, [str_sec_ctrl3]
     call blit_str_vga
 
-    ; 8. Row 8: ATA Status
+    ; ATA status labels
     mov REG_DI, VGA_BASE + (8 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_ata1]
@@ -599,22 +570,22 @@ render_static_layout:
     mov ah, ATTR_TEXT
     lea REG_SI, [str_sec_ata_rdy]
     call blit_str_vga
-    mov REG_DI, VGA_BASE + (8 * 80 + 54) * 2
+    mov REG_DI, VGA_BASE + (8 * 80 + 53) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_sec_ata_err]
     call blit_str_vga
-    mov REG_DI, VGA_BASE + (8 * 80 + 61) * 2
+    mov REG_DI, VGA_BASE + (8 * 80 + 59) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_bracket_close]
     call blit_str_vga
 
-    ; 9. Row 9: ATA Last I/O Sector
+    ; ATA last LBA label
     mov REG_DI, VGA_BASE + (9 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_lba]
     call blit_str_vga
 
-    ; 10. Row 11: Keyboard I/O
+    ; Keyboard status labels
     mov REG_DI, VGA_BASE + (11 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_sec_kbd1]
@@ -624,38 +595,33 @@ render_static_layout:
     lea REG_SI, [str_sec_kbd2]
     call blit_str_vga
 
-    ; 11. Rows 14..19: Architecture Info Box
+    ; Architecture summary box
     mov REG_DI, VGA_BASE + (14 * 80 + 2) * 2
     mov ah, ATTR_LABEL
     lea REG_SI, [str_info_title]
     call blit_str_vga
-
     mov REG_DI, VGA_BASE + (15 * 80 + 2) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_info_1]
     call blit_str_vga
-
     mov REG_DI, VGA_BASE + (16 * 80 + 2) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_info_2]
     call blit_str_vga
-
     mov REG_DI, VGA_BASE + (17 * 80 + 2) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_info_3]
     call blit_str_vga
-
     mov REG_DI, VGA_BASE + (18 * 80 + 2) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_info_4]
     call blit_str_vga
-
     mov REG_DI, VGA_BASE + (19 * 80 + 2) * 2
     mov ah, ATTR_TEXT
     lea REG_SI, [str_info_5]
     call blit_str_vga
 
-    ; 12. Row 24: Status Footer (White on Green)
+    ; Bottom status footer
     mov REG_DI, VGA_BASE + (24 * 80 * 2)
     mov ax, (ATTR_FOOTER << 8) | ' '
     mov ecx, VGA_COLS
@@ -667,21 +633,15 @@ render_static_layout:
 
     ret
 
-; ==============================================================================
-; Direct VGA rendering helpers via stosw / lodsb
-; ==============================================================================
-
-; blit_divider_line: Draws an 80-column horizontal divider line
-; REG_DI = row start address in VGA buffer
+; Draw 80-column horizontal divider
 blit_divider_line:
-    mov ax, (ATTR_DIVIDER << 8) | 0xC4 ; Single horizontal box-drawing line
+    mov ax, (ATTR_DIVIDER << 8) | 0xC4
     mov ecx, VGA_COLS
     cld
     rep stosw
     ret
 
-; blit_str_vga:
-; Writes null-terminated string from REG_SI with attribute AH to VGA address REG_DI
+; Write string directly to VGA
 blit_str_vga:
     cld
 .loop:
@@ -693,8 +653,7 @@ blit_str_vga:
 .done:
     ret
 
-; write_hex32_vga:
-; Writes 8-digit 32-bit hex value from EAX with attribute CH directly to REG_DI
+; Write 32-bit hex to VGA
 write_hex32_vga:
     push REG_DX
     push REG_CX
@@ -709,7 +668,7 @@ write_hex32_vga:
     add al, 'A' - 10 - '0'
 .d_digit:
     add al, '0'
-    mov ah, ch                  ; Color attribute
+    mov ah, ch
     stosw
     dec ecx
     jnz .h32_loop
@@ -717,8 +676,7 @@ write_hex32_vga:
     pop REG_DX
     ret
 
-; write_hex8_vga:
-; Writes 2-digit 8-bit hex value from AL with attribute CH directly to REG_DI
+; Write 8-bit hex to VGA
 write_hex8_vga:
     push REG_DX
     mov dl, al

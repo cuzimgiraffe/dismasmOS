@@ -14,7 +14,9 @@
 static uint8_t mouse_cycle = 0;
 static uint8_t mouse_packet[4];
 static int has_wheel = 0;
+static uint8_t mouse_dev_id = 0;
 
+/* Wait until 8042 input ready */
 static int mouse_wait_write(void) {
     uint32_t timeout = 100000;
     while ((inb(MOUSE_PORT_STATUS) & MOUSE_STATUS_INPUT_BUFFER_FULL) && --timeout) {
@@ -23,6 +25,7 @@ static int mouse_wait_write(void) {
     return (timeout > 0) ? 0 : -1;
 }
 
+/* Wait until 8042 output ready */
 static int mouse_wait_read(void) {
     uint32_t timeout = 100000;
     while (!(inb(MOUSE_PORT_STATUS) & MOUSE_STATUS_OUTPUT_BUFFER_FULL) && --timeout) {
@@ -31,6 +34,7 @@ static int mouse_wait_read(void) {
     return (timeout > 0) ? 0 : -1;
 }
 
+/* Send command byte to mouse */
 static void mouse_write(uint8_t val) {
     mouse_wait_write();
     outb(MOUSE_PORT_CMD, 0xD4);
@@ -38,6 +42,7 @@ static void mouse_write(uint8_t val) {
     outb(MOUSE_PORT_DATA, val);
 }
 
+/* Read byte from mouse controller */
 static uint8_t mouse_read(void) {
     if (mouse_wait_read() != 0) {
         return 0;
@@ -45,6 +50,7 @@ static uint8_t mouse_read(void) {
     return inb(MOUSE_PORT_DATA);
 }
 
+/* Configure PS/2 mouse sample rate */
 static void mouse_set_sample_rate(uint8_t rate) {
     mouse_write(0xF3);
     mouse_read();
@@ -52,15 +58,18 @@ static void mouse_set_sample_rate(uint8_t rate) {
     mouse_read();
 }
 
+/* Return whether scroll wheel exists */
 int mouse_has_wheel(void) {
     return has_wheel;
 }
 
+/* Initialize PS/2 IntelliMouse and IRQ12 */
 void mouse_init(void) {
     mouse_cycle = 0;
     has_wheel = 0;
+    mouse_dev_id = 0;
 
-    /* Drain any stale bytes from controller buffer */
+    /* Drain stale 8042 output bytes */
     for (int i = 0; i < 16; i++) {
         if (inb(MOUSE_PORT_STATUS) & MOUSE_STATUS_OUTPUT_BUFFER_FULL) {
             inb(MOUSE_PORT_DATA);
@@ -69,54 +78,47 @@ void mouse_init(void) {
         }
     }
 
-    /* Enable auxiliary PS/2 device (mouse) */
+    /* Enable auxiliary PS/2 port */
     mouse_wait_write();
     outb(MOUSE_PORT_CMD, 0xA8);
 
-    /* Read controller configuration byte */
+    /* Enable IRQ12 in controller config */
     mouse_wait_write();
     outb(MOUSE_PORT_CMD, 0x20);
     uint8_t status = mouse_read();
-
-    /* Enable mouse interrupt (bit 1) and enable mouse clock (clear bit 5) */
     status |= 0x02;
     status &= (uint8_t)~0x20;
 
-    /* Write back configuration byte */
     mouse_wait_write();
     outb(MOUSE_PORT_CMD, 0x60);
     mouse_wait_write();
     outb(MOUSE_PORT_DATA, status);
 
-    /* Set default mouse settings */
+    /* Reset to default mouse settings */
     mouse_write(0xF6);
     mouse_read();
 
-    /* IntelliMouse wheel detection magic sequence: sample rates 200, 100, 80 */
+    /* Enable IntelliMouse scroll wheel mode */
     mouse_set_sample_rate(200);
     mouse_set_sample_rate(100);
     mouse_set_sample_rate(80);
 
-    /* Query device ID */
+    /* Query PS/2 mouse device ID */
     mouse_write(0xF2);
     mouse_read();
-    uint8_t dev_id = mouse_read();
+    mouse_dev_id = mouse_read();
+    has_wheel = (mouse_dev_id == 3 || mouse_dev_id == 4) ? 1 : 0;
 
-    if (dev_id == 3 || dev_id == 4) {
-        has_wheel = 1;
-    } else {
-        has_wheel = 0;
-    }
-
-    /* Enable packet streaming */
+    /* Enable packet data streaming */
     mouse_write(0xF4);
     mouse_read();
 
-    /* Unmask Cascade (IRQ 2) and PS/2 Mouse (IRQ 12) */
+    /* Unmask cascade IRQ2 and IRQ12 */
     pic_unmask_irq(2);
     pic_unmask_irq(12);
 }
 
+/* Decode PS/2 mouse IRQ12 packets */
 void mouse_handler(void) {
     uint8_t status = inb(MOUSE_PORT_STATUS);
 
@@ -125,7 +127,7 @@ void mouse_handler(void) {
 
         if (status & MOUSE_STATUS_MOUSE_DATA) {
             if (mouse_cycle == 0) {
-                /* Bit 3 of byte 0 must be 1 in standard PS/2 packets */
+                /* Sync on packet bit 3 */
                 if (data & 0x08) {
                     mouse_packet[0] = data;
                     mouse_cycle = 1;
@@ -135,17 +137,15 @@ void mouse_handler(void) {
                 mouse_cycle = 2;
             } else if (mouse_cycle == 2) {
                 mouse_packet[2] = data;
-                if (has_wheel) {
-                    mouse_cycle = 3;
-                } else {
-                    mouse_cycle = 0;
-                }
+                mouse_cycle = has_wheel ? 3 : 0;
             } else if (mouse_cycle == 3) {
                 mouse_packet[3] = data;
                 mouse_cycle = 0;
 
-                /* Decode Z-axis (scroll wheel) */
-                int8_t z = (int8_t)mouse_packet[3];
+                /* Extract signed wheel Z delta */
+                int8_t z = (mouse_dev_id == 4)
+                    ? (int8_t)((int8_t)(mouse_packet[3] << 4) >> 4)
+                    : (int8_t)mouse_packet[3];
                 if (z > 0) {
                     kbd_enqueue_key(KEY_SCROLL_UP);
                 } else if (z < 0) {
