@@ -9,15 +9,14 @@ const char *SYSTEM_BUILD   = "VF001.04.0.2026";
 #include "io.h"
 #include "proc.h"
 #include "em.h"
+#include "compasm.h"
+#include "wrk.h"
 #include "heap.h"
 #include "wdid.h"
-<<<<<<< HEAD
 #include "fs_ata.h"
 #include "ata.h"
 #include "ntfs.h"
 #include "pr_mon.h"
-=======
->>>>>>> 178f31192094617df49250bf3c3a2f8dcf53aaf3
 
 
 #define CMD_MAX_LEN 128
@@ -528,6 +527,7 @@ static int cmd_calc(int argc, char **argv) {
     }
     calc_ptr = buf;
     calc_err = 0;
+    wrk_kv("CALC", "evaluating recursive-descent expression", buf);
     int64_t res = calc_parse_expr();
     calc_skip();
     if (*calc_ptr != '\0' && !calc_err) {
@@ -705,6 +705,7 @@ static int cmd_colr(int argc, char **argv) {
 
 static int cmd_heap(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "test") == 0) {
+        wrk_step("HEAP", "running malloc/calloc/realloc/free coalescing validation");
         vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
         vga_puts("Running Kernel Heap Allocator Self-Test (malloc, calloc, realloc, free)...\n");
         vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
@@ -768,7 +769,6 @@ static int cmd_heap(int argc, char **argv) {
 
 static void cmd_help(void) {
     vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
-<<<<<<< HEAD
     vga_puts("dismasmOS 1.4 Available Commands:\n");
     vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
     vga_puts("  wdid       - manual reader like linux man (wdid <cmd>, scroll: wheel/pgup/pgdn)\n");
@@ -780,11 +780,13 @@ static void cmd_help(void) {
     vga_puts("  dump       - memory hex and ascii dump (dump 0x1000 64)\n");
     vga_puts("  reg        - display cpu 64-bit and control registers\n");
     vga_puts("  asm        - execute raw machine code or opcode mnemonic\n");
+    vga_puts("  compasm    - auto-compile, optimize & link .asm -> executable (-r to run)\n");
+    vga_puts("  run / ./   - execute a compiled DASX assembly program\n");
     vga_puts("  lsf        - list files and dirs (flags: -s size in KiB & hex, -p perms)\n");
     vga_puts("  cd         - change working directory\n");
     vga_puts("  makedir    - create a new directory\n");
     vga_puts("  changes    - view filesystem access and modification audit log\n");
-    vga_puts("  em         - vi-style text editor (Alt for commands: ;wsc, ;q, ;s, ;-m)\n");
+    vga_puts("  em         - syntax & error-highlighting editor (Alt: ;s ;wsc ;c ;r ;e ;h)\n");
     vga_puts("  cat        - display file content\n");
     vga_puts("  echo       - print or redirect text into file (> file)\n");
     vga_puts("  touch      - create empty file\n");
@@ -807,36 +809,7 @@ static void cmd_help(void) {
     vga_puts("  shutdown   - power off / halt system via hardware assembly\n");
     vga_puts("  reboot     - reboot machine\n");
     vga_puts("  &&         - chain multiple commands sequentially\n");
-=======
-    vga_puts("dismasmOS 1.4 Available Commands (24):\n");
-    vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
-    vga_puts("  wdid      - manual reader like linux man (wdid <cmd>, scroll: wheel/pgup/pgdn)\n");
-    vga_puts("  help      - display available commands\n");
-    vga_puts("  clear     - clear console screen\n");
-    vga_puts("  colr      - display 16-color 1-bit spot for color (colr (farbe))\n");
-    vga_puts("  heap      - kernel heap allocator status & self-test (heap test)\n");
-    vga_puts("  calc      - integer arithmetic calculator (calc 10 + 5 * 2)\n");
-    vga_puts("  dump      - memory hex and ascii dump (dump 0x1000 64)\n");
-    vga_puts("  reg       - display cpu 64-bit and control registers\n");
-    vga_puts("  asm       - execute raw machine code or opcode mnemonic\n");
-    vga_puts("  lsf       - list files and dirs (flags: -s size in KiB & hex, -p perms)\n");
-    vga_puts("  cd        - change working directory\n");
-    vga_puts("  makedir   - create a new directory\n");
-    vga_puts("  changes   - view filesystem access and modification audit log\n");
-    vga_puts("  em        - vi-style text editor (Alt for commands: ;wsc, ;q, ;s, ;-m)\n");
-    vga_puts("  cat       - display file content\n");
-    vga_puts("  echo      - print or redirect text into file (> file)\n");
-    vga_puts("  touch     - create empty file\n");
-    vga_puts("  rm        - remove file or directory\n");
-    vga_puts("  grep      - search pattern in file\n");
-    vga_puts("  pr        - process management (start, kill, -c, status)\n");
-    vga_puts("  uname     - system information\n");
-    vga_puts("  MemRep    - memory allocation report\n");
-    vga_puts("  lang      - switch keyboard layout (de / en)\n");
-    vga_puts("  shutdown  - power off / halt system via hardware assembly\n");
-    vga_puts("  reboot    - reboot machine\n");
-    vga_puts("  &&        - chain multiple commands sequentially\n");
->>>>>>> 178f31192094617df49250bf3c3a2f8dcf53aaf3
+    vga_puts("  | wrk      - live background trace for any command (e.g. compasm a.asm | wrk)\n");
 }
 
 
@@ -940,6 +913,7 @@ static int cmd_lsf(int argc, char **argv) {
         return 1;
     }
 
+    wrk_kv("VFS", "scanning directory entries", resolved);
     fs_list(resolved, show_size, show_perm);
     return 0;
 }
@@ -970,6 +944,8 @@ static int cmd_cat(int argc, char **argv) {
     }
 
     fs_log_change("VIEW", "root", resolved);
+    wrk_kv("VFS", "streaming file contents", resolved);
+    wrk_num("VFS", "payload length", (int64_t)file->size, "bytes");
     vga_puts(file->data);
     if (file->size > 0 && file->data[file->size - 1] != '\n') {
         vga_putchar('\n');
@@ -1391,8 +1367,12 @@ static void cmd_em(int argc, char **argv) {
     char resolved[FS_MAX_PATH];
     fs_resolve_path(shell_cwd, argv[1], resolved);
 
+    wrk_kv("EM", "launching full-screen editor on", resolved);
+    wrk_set_paused(1);
     em_run(resolved);
     vga_clear();
+    wrk_set_paused(0);
+    wrk_kv("EM", "exited editor session for", resolved);
 }
 
 static int tokenize(char *line, char **argv, int max_args) {
@@ -1418,6 +1398,10 @@ static int execute_command(int argc, char **argv) {
     if (argc == 0) {
         return 0;
     }
+    wrk_kv("SHELL", "dispatching command", argv[0]);
+    if (argc > 1) {
+        wrk_num("SHELL", "parsed arguments", argc - 1, "args");
+    }
     if (strcmp(argv[0], "wdid") == 0 || strcmp(argv[0], "man") == 0) {
         return cmd_wdid(argc, argv);
     } else if (strcmp(argv[0], "help") == 0) {
@@ -1438,6 +1422,17 @@ static int execute_command(int argc, char **argv) {
         return cmd_reg();
     } else if (strcmp(argv[0], "asm") == 0) {
         return cmd_asm(argc, argv);
+    } else if (strcmp(argv[0], "compasm") == 0) {
+        return cmd_compasm(argc, argv, shell_cwd);
+    } else if (strcmp(argv[0], "run") == 0) {
+        if (argc < 2) {
+            vga_puts("usage: run <program>\n");
+            sound_error();
+            return 1;
+        }
+        char resolved[FS_MAX_PATH];
+        fs_resolve_path(shell_cwd, argv[1], resolved);
+        return compasm_exec_file(resolved, 0);
     } else if (strcmp(argv[0], "echo") == 0) {
         cmd_echo(argc, argv);
         return 0;
@@ -1506,6 +1501,13 @@ static int execute_command(int argc, char **argv) {
         sys_reboot();
         return 0;
     } else {
+        /* Support direct execution of compiled DASX programs via ./prog, /path/prog, or prog */
+        char resolved[FS_MAX_PATH];
+        fs_resolve_path(shell_cwd, argv[0], resolved);
+        struct fs_file *exec_f = fs_find(resolved);
+        if (exec_f && !exec_f->is_dir && compasm_is_dasx(exec_f->data, exec_f->size)) {
+            return compasm_exec_file(resolved, 0);
+        }
         vga_puts("unknown command: ");
         vga_puts(argv[0]);
         vga_puts(" (type 'help' for list)\n");
@@ -1524,7 +1526,62 @@ static void print_prompt(void) {
     vga_puts(" | >>> ");
 }
 
+static char *find_pipe_outside_quotes(char *s) {
+    int in_sq = 0;
+    int in_dq = 0;
+    for (char *p = s; *p != '\0'; p++) {
+        if (*p == '\'' && !in_dq) in_sq = !in_sq;
+        else if (*p == '"' && !in_sq) in_dq = !in_dq;
+        else if (!in_sq && !in_dq && *p == '|') return p;
+    }
+    return NULL;
+}
+
 static int handle_single_command(char *cmd_buf) {
+    int wrk_mode = 0;
+    char wrk_label[CMD_MAX_LEN];
+    wrk_label[0] = '\0';
+
+    char *pipe_pos = find_pipe_outside_quotes(cmd_buf);
+    if (pipe_pos != NULL) {
+        *pipe_pos = '\0';
+        char *rhs = pipe_pos + 1;
+        while (*rhs == ' ' || *rhs == '\t') rhs++;
+        char *r_end = rhs + strlen(rhs);
+        while (r_end > rhs && (*(r_end - 1) == ' ' || *(r_end - 1) == '\t')) r_end--;
+        *r_end = '\0';
+
+        if (strcmp(rhs, "wrk") == 0 || strcmp(rhs, "WRK") == 0) {
+            wrk_mode = 1;
+        } else {
+            vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
+            vga_puts("pipe error: unknown stage '| ");
+            vga_puts(rhs);
+            vga_puts("' (supported: '| wrk' live work tracer)\n");
+            vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+            sound_error();
+            return 1;
+        }
+
+        /* Trim left-hand command */
+        while (*cmd_buf == ' ' || *cmd_buf == '\t') cmd_buf++;
+        char *l_end = cmd_buf + strlen(cmd_buf);
+        while (l_end > cmd_buf && (*(l_end - 1) == ' ' || *(l_end - 1) == '\t')) l_end--;
+        *l_end = '\0';
+
+        if (*cmd_buf == '\0') {
+            vga_puts("usage: <command> | wrk\n");
+            sound_error();
+            return 1;
+        }
+
+        strncpy(wrk_label, cmd_buf, sizeof(wrk_label) - 1);
+        wrk_label[sizeof(wrk_label) - 1] = '\0';
+        wrk_begin(wrk_label);
+        wrk_kv("SHELL", "cwd", shell_cwd);
+    }
+
+    int ret_code = 0;
     char *redir = strchr(cmd_buf, '>');
     if (redir != NULL) {
         *redir = '\0';
@@ -1541,6 +1598,7 @@ static int handle_single_command(char *cmd_buf) {
         if (*target == '\0') {
             vga_puts("syntax error: no file after '>'\n");
             sound_error();
+            if (wrk_mode) wrk_end(wrk_label, 1);
             return 1;
         }
 
@@ -1570,6 +1628,7 @@ static int handle_single_command(char *cmd_buf) {
 
             char resolved_target[FS_MAX_PATH];
             fs_resolve_path(shell_cwd, target, resolved_target);
+            wrk_kv("REDIR", "resolving output target", resolved_target);
 
             int exists = (fs_find(resolved_target) != NULL);
             if (!exists) {
@@ -1578,6 +1637,7 @@ static int handle_single_command(char *cmd_buf) {
                     vga_puts(resolved_target);
                     vga_putchar('\n');
                     sound_error();
+                    if (wrk_mode) wrk_end(wrk_label, 1);
                     return 1;
                 }
                 fs_log_change("CREATED", "root", resolved_target);
@@ -1586,13 +1646,18 @@ static int handle_single_command(char *cmd_buf) {
             if (exists) {
                 fs_log_change("EDITED", "root", resolved_target);
             }
+            if (wrk_mode) wrk_end(wrk_label, 0);
             return 0;
         }
     }
 
     char *argv[MAX_ARGS];
     int argc = tokenize(cmd_buf, argv, MAX_ARGS);
-    return execute_command(argc, argv);
+    ret_code = execute_command(argc, argv);
+    if (wrk_mode) {
+        wrk_end(argc > 0 ? argv[0] : wrk_label, ret_code);
+    }
+    return ret_code;
 }
 
 static void handle_line(char *cmd_buf) {

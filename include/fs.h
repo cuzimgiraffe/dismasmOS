@@ -5,7 +5,7 @@
 
 #define FS_MAX_FILES 64
 #define FS_MAX_PATH 64
-#define FS_MAX_FILESIZE 2048
+#define FS_MAX_FILESIZE 4096
 #define FS_MAX_CHANGES 64
 
 struct fs_file {

@@ -168,27 +168,33 @@ static const char * const doc_em_lines[] = {
     "",
     "OPERATING MODES",
     "  1. DIRECT WRITING MODE (Default):",
-    "     Text characters, spaces, punctuation, and newlines are typed directly",
-    "     into the buffer at the blinking hardware cursor position.",
-    "     Use Arrow Keys to move the cursor freely through the text.",
+    "     Characters are inserted directly at the cursor with auto-indentation",
+    "     (Enter preserves leading spaces and adds +4 spaces after ':' in ASM/PY).",
+    "     Supports Arrows, Home/End, PageUp/PageDown, and Mouse Scroll Wheel.",
     "",
     "  2. COMMAND MODE (Left Alt key):",
-    "     Press the Left Alt key to open the command prompt on row 24.",
-    "     Supported commands:",
-    "       ;wsc  - Write, save changes to RAMFS, and close the editor.",
-    "       ;s    - Save changes to RAMFS without closing the editor.",
-    "       ;q    - Quit editor immediately without saving changes.",
-    "       ;-m   - Hop cursor directly to the next detected typo/unknown word.",
-    "     Pressing Alt or Escape again returns immediately to direct writing mode.",
+    "     Press Left Alt to open the ';' command bar on row 24:",
+    "       ;s / ;w       - Save document to RAMFS/NTFS.",
+    "       ;wsc / ;wq    - Save changes and close editor.",
+    "       ;q / ;q!      - Quit (warns on unsaved changes; ;q! forces quit).",
+    "       ;c / ;build   - Save and compile ASM file in-place via compasm.",
+    "       ;r / ;run     - Save, compile, and execute ASM program.",
+    "       ;e / ;-m      - Jump cursor to the next highlighted error line.",
+    "       ;g <line>     - Go directly to a specific line number.",
+    "       ;f <text>     - Find text in the document.",
+    "       ;dd           - Delete the current line.",
+    "       ;ft <mode>    - Switch syntax mode (asm, py, txt, sys, sh, md).",
+    "       ;h / ;help    - Display built-in interactive quick reference.",
     "",
-    "SYNTAX & VOCABULARY VALIDATION",
-    "  em inspects the file extension to load specialized language dictionaries:",
-    "    - Bash Scripting (.sh, .bash, sh.cfg, aliases): Shell keywords.",
-    "    - Python (.py, .pyw): Python keywords, builtins, and exceptions.",
-    "    - Markdown (.md, .markdown, README): Markdown documentation vocabulary.",
-    "    - C / System: C types, kernel structs, and x86 register tokens.",
-    "  Recognized vocabulary words render in clean white text; unknown tokens and",
-    "  typos are highlighted in bright red.",
+    "SYNTAX & ERROR-LINE HIGHLIGHTING",
+    "  em provides real-time, token-based syntax highlighting for:",
+    "    - ASM (.asm, .s): Mnemonics, registers, directives, labels, numbers.",
+    "    - Python (.py):   Keywords, builtins, constants, decorators, strings.",
+    "    - Plain Text (.txt): Headings, bullets, numbers, paths, OK/TODO/ERROR tags.",
+    "    - System Files (.cfg, .sys, .map, fstab, /etc, /boot, /krnl): Keys & values.",
+    "    - Bash (.sh) & Markdown (.md).",
+    "  Lines containing assembler or syntax errors are highlighted with a full",
+    "  RED background and '!' gutter marker, with the diagnostic shown on row 24.",
     "",
     "SYSTEM FILE PROTECTION DIALOG",
     "  Opening sensitive system files located in /boot or /krnl activates an",
@@ -196,7 +202,7 @@ static const char * const doc_em_lines[] = {
     "  and confirm with [ OK ] before editing system assets.",
     "",
     "SEE ALSO",
-    "  cat, touch, changes, wdid"
+    "  compasm, cat, touch, changes, wdid"
 };
 
 /* 6. CAT MANUAL ENTRY */
@@ -416,7 +422,6 @@ const struct wdid_entry wdid_doc_grep = {
     "grep", "find", "Search for text patterns line-by-line within a file",
     doc_grep_lines, sizeof(doc_grep_lines) / sizeof(doc_grep_lines[0])
 };
-<<<<<<< HEAD
 
 /* 11. BLKID MANUAL ENTRY */
 static const char * const doc_blkid_lines[] = {
@@ -499,5 +504,3 @@ const struct wdid_entry wdid_doc_ntfsformat = {
     "ntfsformat", "mkfs.ntfs", "Format an ATA drive as NTFS 3.1 (ntfsformat [/dev/sdX])",
     doc_ntfsformat_lines, sizeof(doc_ntfsformat_lines) / sizeof(doc_ntfsformat_lines[0])
 };
-=======
->>>>>>> 178f31192094617df49250bf3c3a2f8dcf53aaf3

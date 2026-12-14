@@ -1,4 +1,6 @@
 #include "fs.h"
+#include "compasm.h"
+#include "wrk.h"
 #include "ata.h"
 #include "ntfs.h"
 #include "string.h"
@@ -206,6 +208,7 @@ int fs_mkdir(const char *path) {
     }
     strncpy(f->path, path, FS_MAX_PATH - 1);
     f->path[FS_MAX_PATH - 1] = '\0';
+    wrk_kv("VFS", "mkdir allocated directory node", path);
     return 0;
 }
 
@@ -239,6 +242,7 @@ int fs_create(const char *path) {
     }
     strncpy(f->path, path, FS_MAX_PATH - 1);
     f->path[FS_MAX_PATH - 1] = '\0';
+    wrk_kv("VFS", "created file node", path);
     return 0;
 }
 
@@ -253,7 +257,7 @@ int fs_write(const char *path, const char *data, size_t size) {
                 return -1;
             }
         } else if (strcmp(path, "/etc/fstab") == 0) {
-            char tmp_fstab[FS_MAX_FILESIZE];
+            static char tmp_fstab[FS_MAX_FILESIZE];
             size_t flen = (size < FS_MAX_FILESIZE - 1) ? size : (FS_MAX_FILESIZE - 1);
             memcpy(tmp_fstab, data, flen);
             tmp_fstab[flen] = '\0';
@@ -266,6 +270,7 @@ int fs_write(const char *path, const char *data, size_t size) {
     memcpy(file->data, data, size);
     file->data[size] = '\0';
     file->size = size;
+    wrk_num("VFS", "wrote payload to RAMFS node", (int64_t)size, "bytes");
     return 0;
 }
 
@@ -274,6 +279,7 @@ int fs_delete(const char *path) {
     if (!file) {
         return -1;
     }
+    wrk_kv("VFS", "unlinked node", path);
     file->used = 0;
     file->path[0] = '\0';
     file->data[0] = '\0';
@@ -368,12 +374,17 @@ void fs_list(const char *dir_path, int show_size, int show_perm) {
 
         count++;
 
+        int is_exec = (!files[i].is_dir && compasm_is_dasx(files[i].data, files[i].size));
+
         if (show_perm) {
             if (files[i].is_dir) {
                 vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
                 print_pad("drwxr-xr-x", 14);
             } else if (files[i].is_system) {
                 vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
+                print_pad("-rwxr-xr-x", 14);
+            } else if (is_exec) {
+                vga_set_color(VGA_COLOR_LIGHT_GREEN, VGA_COLOR_BLACK);
                 print_pad("-rwxr-xr-x", 14);
             } else {
                 vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
@@ -411,6 +422,10 @@ void fs_list(const char *dir_path, int show_size, int show_perm) {
             vga_puts("/\n");
         } else if (files[i].is_system) {
             vga_set_color(VGA_COLOR_YELLOW, VGA_COLOR_BLACK);
+            vga_puts(rel_name);
+            vga_putchar('\n');
+        } else if (is_exec) {
+            vga_set_color(VGA_COLOR_LIGHT_GREEN, VGA_COLOR_BLACK);
             vga_puts(rel_name);
             vga_putchar('\n');
         } else {
@@ -500,6 +515,79 @@ void fs_init(void) {
     fs_create("/etc/fstab");
     const char *fstab = "# <file system> <mount point> <type> <options>\nramfs           /             ramfs  rw,relatime 0 0\n";
     fs_write("/etc/fstab", fstab, strlen(fstab));
+
+    /* Starter workspace samples in /home */
+    fs_create("/home/hello.asm");
+    const char *hello_asm =
+        "; dismasmOS x86_64 Assembly Demo\n"
+        "; Build & run: compasm hello.asm -r\n"
+        "section .data\n"
+        "    msg db \"Hello from dismasmOS x86_64 ASM! Sum 1..10 = \", 0\n"
+        "    nl  db 10, 0\n"
+        "\n"
+        "section .text\n"
+        "    global _start\n"
+        "_start:\n"
+        "    ; Print greeting via int 0x80 (SYS_WRITE = 1)\n"
+        "    mov rax, 5          ; SYS_SETCOLOR (light green)\n"
+        "    mov rdi, 10\n"
+        "    mov rsi, 0\n"
+        "    int 0x80\n"
+        "\n"
+        "    mov rax, 1\n"
+        "    lea rsi, [rel msg]\n"
+        "    mov rdx, 0          ; 0 = null-terminated\n"
+        "    int 0x80\n"
+        "\n"
+        "    ; Compute sum(1..10) = 55\n"
+        "    mov rax, 0\n"
+        "    mov rcx, 10\n"
+        ".loop:\n"
+        "    add rax, rcx\n"
+        "    dec rcx\n"
+        "    cmp rcx, 0\n"
+        "    jne .loop\n"
+        "\n"
+        "    ; Print integer result (SYS_PRINT_INT = 2)\n"
+        "    push rax\n"
+        "    mov rdi, rax\n"
+        "    mov rax, 2\n"
+        "    int 0x80\n"
+        "\n"
+        "    mov rax, 1\n"
+        "    lea rsi, [rel nl]\n"
+        "    mov rdx, 0\n"
+        "    int 0x80\n"
+        "\n"
+        "    pop rax             ; return 55 in RAX\n"
+        "    ret\n";
+    fs_write("/home/hello.asm", hello_asm, strlen(hello_asm));
+
+    fs_create("/home/demo.py");
+    const char *demo_py =
+        "# dismasmOS Python Syntax Highlighting Sample\n"
+        "def factorial(n):\n"
+        "    result = 1\n"
+        "    for i in range(1, n + 1):\n"
+        "        result = result * i\n"
+        "    return result\n"
+        "\n"
+        "if __name__ == \"__main__\":\n"
+        "    print(\"5! =\", factorial(5))\n";
+    fs_write("/home/demo.py", demo_py, strlen(demo_py));
+
+    fs_create("/home/notes.txt");
+    const char *notes_txt =
+        "DISMASMOS QUICK START:\n"
+        "======================\n"
+        "- Compile & run ASM:  compasm hello.asm -r\n"
+        "- Open ASM in editor: em hello.asm\n"
+        "- Keep .o object:     compasm hello.asm -k -d\n"
+        "- Run binary:         ./hello\n"
+        "\n"
+        "TIP: Press Left Alt inside 'em' for commands (;s ;wsc ;c ;r ;e ;h).\n"
+        "NOTE: Lines with syntax/ASM errors are highlighted in RED.\n";
+    fs_write("/home/notes.txt", notes_txt, strlen(notes_txt));
 }
 
 void fs_mount_ntfs(void) {
@@ -512,7 +600,7 @@ void fs_mount_ntfs(void) {
         fs_mkdir("/ntfs");
     }
 
-    char fstab_disk[FS_MAX_FILESIZE];
+    static char fstab_disk[FS_MAX_FILESIZE];
     int64_t fstab_rd = ntfs_read_file(NTFS_PERSISTENT_FSTAB_FILE, fstab_disk, sizeof(fstab_disk) - 1);
     if (fstab_rd > 0) {
         fstab_disk[fstab_rd] = '\0';
