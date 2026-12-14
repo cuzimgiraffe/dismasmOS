@@ -2,12 +2,12 @@
 #include "io.h"
 #include "string.h"
 
-
 static volatile uint16_t *vga_buffer = (volatile uint16_t *)0xB8000;
 static size_t vga_row = 0;
 static size_t vga_col = 0;
 static uint8_t vga_attrib = 0x07;
 
+/* Update VGA CRT hardware cursor */
 void vga_update_cursor(int x, int y) {
     uint16_t pos = (uint16_t)(y * VGA_WIDTH + x);
     outb(0x3D4, 0x0F);
@@ -16,6 +16,7 @@ void vga_update_cursor(int x, int y) {
     outb(0x3D5, (uint8_t)((pos >> 8) & 0xFF));
 }
 
+/* Scroll screen up one row */
 static void vga_scroll(void) {
     if (vga_row >= VGA_HEIGHT) {
         for (size_t y = 0; y < VGA_HEIGHT - 1; y++) {
@@ -30,10 +31,12 @@ static void vga_scroll(void) {
     }
 }
 
+/* Set active VGA text colors */
 void vga_set_color(uint8_t fg, uint8_t bg) {
     vga_attrib = (uint8_t)(fg | (bg << 4));
 }
 
+/* Clear screen and reset cursor */
 void vga_clear(void) {
     for (size_t y = 0; y < VGA_HEIGHT; y++) {
         for (size_t x = 0; x < VGA_WIDTH; x++) {
@@ -45,19 +48,27 @@ void vga_clear(void) {
     vga_update_cursor(0, 0);
 }
 
+/* Initialize default white-on-black VGA */
 void vga_init(void) {
     vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
     vga_clear();
 }
 
+/* Erase previous cell including wrap */
 void vga_backspace(void) {
     if (vga_col > 0) {
         vga_col--;
-        vga_buffer[vga_row * VGA_WIDTH + vga_col] = (uint16_t)' ' | ((uint16_t)vga_attrib << 8);
-        vga_update_cursor(vga_col, vga_row);
+    } else if (vga_row > 0) {
+        vga_row--;
+        vga_col = VGA_WIDTH - 1;
+    } else {
+        return;
     }
+    vga_buffer[vga_row * VGA_WIDTH + vga_col] = (uint16_t)' ' | ((uint16_t)vga_attrib << 8);
+    vga_update_cursor((int)vga_col, (int)vga_row);
 }
 
+/* Write single character to console */
 void vga_putchar(char c) {
     if (c == '\n') {
         vga_col = 0;
@@ -68,7 +79,12 @@ void vga_putchar(char c) {
         vga_backspace();
         return;
     } else if (c == '\t') {
-        vga_col = (vga_col + 4) & ~3;
+        size_t next = (vga_col + 4) & ~3;
+        if (next > VGA_WIDTH) next = VGA_WIDTH;
+        while (vga_col < next) {
+            vga_buffer[vga_row * VGA_WIDTH + vga_col] = (uint16_t)' ' | ((uint16_t)vga_attrib << 8);
+            vga_col++;
+        }
     } else {
         vga_buffer[vga_row * VGA_WIDTH + vga_col] = (uint16_t)(uint8_t)c | ((uint16_t)vga_attrib << 8);
         vga_col++;
@@ -80,25 +96,29 @@ void vga_putchar(char c) {
     }
 
     vga_scroll();
-    vga_update_cursor(vga_col, vga_row);
+    vga_update_cursor((int)vga_col, (int)vga_row);
 }
 
+/* Write byte buffer to console */
 void vga_write(const char *data, size_t size) {
     for (size_t i = 0; i < size; i++) {
         vga_putchar(data[i]);
     }
 }
 
+/* Write null-terminated string to console */
 void vga_puts(const char *str) {
     while (*str) {
         vga_putchar(*str++);
     }
 }
 
+/* Return active foreground color index */
 uint8_t vga_get_current_color(void) {
     return vga_attrib & 0x0F;
 }
 
+/* Print solid 1-bit colored block */
 void vga_print_1bit_spot(uint8_t color) {
     uint8_t old_attrib = vga_attrib;
     vga_set_color(color, VGA_COLOR_BLACK);
@@ -107,24 +127,13 @@ void vga_print_1bit_spot(uint8_t color) {
 }
 
 static const char *color_names[16] = {
-    "black",
-    "blue",
-    "green",
-    "cyan",
-    "red",
-    "magenta",
-    "brown",
-    "light_grey",
-    "dark_grey",
-    "light_blue",
-    "light_green",
-    "light_cyan",
-    "light_red",
-    "light_magenta",
-    "yellow",
-    "white"
+    "black", "blue", "green", "cyan",
+    "red", "magenta", "brown", "light_grey",
+    "dark_grey", "light_blue", "light_green", "light_cyan",
+    "light_red", "light_magenta", "yellow", "white"
 };
 
+/* Map color index to name */
 const char *vga_get_color_name(uint8_t color) {
     if (color < 16) {
         return color_names[color];
@@ -132,6 +141,7 @@ const char *vga_get_color_name(uint8_t color) {
     return "unknown";
 }
 
+/* Parse numeric or named color */
 int vga_parse_color(const char *str) {
     if (str == NULL) {
         return -1;
@@ -159,7 +169,6 @@ int vga_parse_color(const char *str) {
     }
 
     if (strcmp(clean, "black") == 0 || strcmp(clean, "schwarz") == 0) return VGA_COLOR_BLACK;
-
     if (strcmp(clean, "blue") == 0 || strcmp(clean, "blau") == 0) return VGA_COLOR_BLUE;
     if (strcmp(clean, "green") == 0 || strcmp(clean, "gruen") == 0 || strcmp(clean, "grün") == 0) return VGA_COLOR_GREEN;
     if (strcmp(clean, "cyan") == 0 || strcmp(clean, "tuerkis") == 0 || strcmp(clean, "türkis") == 0) return VGA_COLOR_CYAN;
@@ -183,4 +192,3 @@ int vga_parse_color(const char *str) {
 
     return -1;
 }
-

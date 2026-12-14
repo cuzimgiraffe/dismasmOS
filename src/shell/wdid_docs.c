@@ -15,6 +15,7 @@ extern const struct wdid_entry wdid_doc_calc;
 extern const struct wdid_entry wdid_doc_dump;
 extern const struct wdid_entry wdid_doc_reg;
 extern const struct wdid_entry wdid_doc_asm;
+extern const struct wdid_entry wdid_doc_compasm;
 extern const struct wdid_entry wdid_doc_pr;
 
 extern const struct wdid_entry wdid_doc_lsf;
@@ -27,6 +28,9 @@ extern const struct wdid_entry wdid_doc_echo;
 extern const struct wdid_entry wdid_doc_touch;
 extern const struct wdid_entry wdid_doc_rm;
 extern const struct wdid_entry wdid_doc_grep;
+extern const struct wdid_entry wdid_doc_blkid;
+extern const struct wdid_entry wdid_doc_ntfsinfo;
+extern const struct wdid_entry wdid_doc_ntfsformat;
 
 /* Operator && manual entry */
 static const char * const doc_chain_lines[] = {
@@ -63,6 +67,50 @@ static const struct wdid_entry wdid_doc_chain = {
     doc_chain_lines, sizeof(doc_chain_lines) / sizeof(doc_chain_lines[0])
 };
 
+/* Live tracer manual entry */
+static const char * const doc_wrk_lines[] = {
+    "NAME",
+    "  | wrk - Live background pipeline and kernel activity tracer",
+    "",
+    "SYNOPSIS",
+    "  <command> [args...] | wrk",
+    "",
+    "DESCRIPTION",
+    "  Appending '| wrk' to any shell command activates real-time kernel",
+    "  instrumentation for that command, displaying every background stage,",
+    "  cycle delta, VFS call, optimization rule, relocation patch, and",
+    "  execution step as it happens.",
+    "",
+    "WHAT IT SHOWS",
+    "  - Shell dispatch: working directory, command lookup, argument count.",
+    "  - compasm builds: source read, heap allocation, IR parsing, symbol",
+    "    validation, -O0 baseline, every -O2 optimization rule firing per",
+    "    line, branch relaxation iterations, DASO (.o) emission, PIC",
+    "    relocation patching, FNV-1a checksum packaging, and VFS commit.",
+    "  - Program runs: DASX verification, executable RAM load address,",
+    "    trampoline entry, and heap cleanup.",
+    "  - VFS / Shell ops: node creation, payload writes, unlinks, and",
+    "    total elapsed CPU cycles with final exit status.",
+    "",
+    "EXAMPLES",
+    "  compasm hello.asm -r | wrk",
+    "    Traces every pass of assembling, optimizing, linking, and running.",
+    "",
+    "  compasm opt.asm | wrk && ./opt | wrk",
+    "    Combines '| wrk' cleanly with '&&' command chaining.",
+    "",
+    "  lsf -sp | wrk",
+    "    Shows shell dispatch and timing around directory listing.",
+    "",
+    "SEE ALSO",
+    "  compasm, &&, help, wdid"
+};
+
+static const struct wdid_entry wdid_doc_wrk = {
+    "wrk", "|", "Live background pipeline & kernel work tracer (<cmd> | wrk)",
+    doc_wrk_lines, sizeof(doc_wrk_lines) / sizeof(doc_wrk_lines[0])
+};
+
 const struct wdid_entry * const wdid_entries[] = {
     &wdid_doc_wdid,
     &wdid_doc_help,
@@ -78,6 +126,7 @@ const struct wdid_entry * const wdid_entries[] = {
     &wdid_doc_dump,
     &wdid_doc_reg,
     &wdid_doc_asm,
+    &wdid_doc_compasm,
     &wdid_doc_pr,
     &wdid_doc_lsf,
     &wdid_doc_cd,
@@ -89,7 +138,11 @@ const struct wdid_entry * const wdid_entries[] = {
     &wdid_doc_touch,
     &wdid_doc_rm,
     &wdid_doc_grep,
-    &wdid_doc_chain
+    &wdid_doc_blkid,
+    &wdid_doc_ntfsinfo,
+    &wdid_doc_ntfsformat,
+    &wdid_doc_chain,
+    &wdid_doc_wrk
 };
 
 const size_t wdid_entry_count = sizeof(wdid_entries) / sizeof(wdid_entries[0]);

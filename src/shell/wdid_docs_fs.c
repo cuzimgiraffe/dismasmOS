@@ -168,27 +168,33 @@ static const char * const doc_em_lines[] = {
     "",
     "OPERATING MODES",
     "  1. DIRECT WRITING MODE (Default):",
-    "     Text characters, spaces, punctuation, and newlines are typed directly",
-    "     into the buffer at the blinking hardware cursor position.",
-    "     Use Arrow Keys to move the cursor freely through the text.",
+    "     Characters are inserted directly at the cursor with auto-indentation",
+    "     (Enter preserves leading spaces and adds +4 spaces after ':' in ASM/PY).",
+    "     Supports Arrows, Home/End, PageUp/PageDown, and Mouse Scroll Wheel.",
     "",
     "  2. COMMAND MODE (Left Alt key):",
-    "     Press the Left Alt key to open the command prompt on row 24.",
-    "     Supported commands:",
-    "       ;wsc  - Write, save changes to RAMFS, and close the editor.",
-    "       ;s    - Save changes to RAMFS without closing the editor.",
-    "       ;q    - Quit editor immediately without saving changes.",
-    "       ;-m   - Hop cursor directly to the next detected typo/unknown word.",
-    "     Pressing Alt or Escape again returns immediately to direct writing mode.",
+    "     Press Left Alt to open the ';' command bar on row 24:",
+    "       ;s / ;w       - Save document to RAMFS/NTFS.",
+    "       ;wsc / ;wq    - Save changes and close editor.",
+    "       ;q / ;q!      - Quit (warns on unsaved changes; ;q! forces quit).",
+    "       ;c / ;build   - Save and compile ASM file in-place via compasm.",
+    "       ;r / ;run     - Save, compile, and execute ASM program.",
+    "       ;e / ;-m      - Jump cursor to the next highlighted error line.",
+    "       ;g <line>     - Go directly to a specific line number.",
+    "       ;f <text>     - Find text in the document.",
+    "       ;dd           - Delete the current line.",
+    "       ;ft <mode>    - Switch syntax mode (asm, py, txt, sys, sh, md).",
+    "       ;h / ;help    - Display built-in interactive quick reference.",
     "",
-    "SYNTAX & VOCABULARY VALIDATION",
-    "  em inspects the file extension to load specialized language dictionaries:",
-    "    - Bash Scripting (.sh, .bash, sh.cfg, aliases): Shell keywords.",
-    "    - Python (.py, .pyw): Python keywords, builtins, and exceptions.",
-    "    - Markdown (.md, .markdown, README): Markdown documentation vocabulary.",
-    "    - C / System: C types, kernel structs, and x86 register tokens.",
-    "  Recognized vocabulary words render in clean white text; unknown tokens and",
-    "  typos are highlighted in bright red.",
+    "SYNTAX & ERROR-LINE HIGHLIGHTING",
+    "  em provides real-time, token-based syntax highlighting for:",
+    "    - ASM (.asm, .s): Mnemonics, registers, directives, labels, numbers.",
+    "    - Python (.py):   Keywords, builtins, constants, decorators, strings.",
+    "    - Plain Text (.txt): Headings, bullets, numbers, paths, OK/TODO/ERROR tags.",
+    "    - System Files (.cfg, .sys, .map, fstab, /etc, /boot, /krnl): Keys & values.",
+    "    - Bash (.sh) & Markdown (.md).",
+    "  Lines containing assembler or syntax errors are highlighted with a full",
+    "  RED background and '!' gutter marker, with the diagnostic shown on row 24.",
     "",
     "SYSTEM FILE PROTECTION DIALOG",
     "  Opening sensitive system files located in /boot or /krnl activates an",
@@ -196,7 +202,7 @@ static const char * const doc_em_lines[] = {
     "  and confirm with [ OK ] before editing system assets.",
     "",
     "SEE ALSO",
-    "  cat, touch, changes, wdid"
+    "  compasm, cat, touch, changes, wdid"
 };
 
 /* 6. CAT MANUAL ENTRY */
@@ -415,4 +421,86 @@ const struct wdid_entry wdid_doc_rm = {
 const struct wdid_entry wdid_doc_grep = {
     "grep", "find", "Search for text patterns line-by-line within a file",
     doc_grep_lines, sizeof(doc_grep_lines) / sizeof(doc_grep_lines[0])
+};
+
+/* 11. BLKID MANUAL ENTRY */
+static const char * const doc_blkid_lines[] = {
+    "NAME",
+    "  blkid - List detected storage block devices, hardware tags, and NTFS UUIDs",
+    "",
+    "SYNOPSIS",
+    "  blkid",
+    "  lsblk",
+    "",
+    "DESCRIPTION",
+    "  The blkid command inspects all 4 ATA/IDE bus slots (/dev/sda through /dev/sdd)",
+    "  and displays Linux-style block device identification attributes, hardware",
+    "  media classification tags, NTFS volume labels, UUIDs, and mount status.",
+    "",
+    "HARDWARE MEDIA TAGGING",
+    "  Drives are automatically classified via ATA IDENTIFY (Words 27..46, Word 169",
+    "  TRIM, and Word 217 Nominal Media Rotation Rate):",
+    "    - Virtual Disks (QEMU/KVM/VMware/VBox/Hyper-V) -> VHD001 .. VHD999",
+    "    - Physical Hard Disk Drives (Rotational HDD)   -> HD001  .. HD999",
+    "    - Physical Solid State Drives (Non-rotational) -> SD001  .. SD999",
+    "",
+    "PERSISTENT LINUX-STYLE SELECTION",
+    "  On first boot, if no NTFS-formatted disk is found, dismasmOS automatically",
+    "  formats the first writable disk as NTFS 3.1, writes its tag into $Volume,",
+    "  and binds its UUID in /etc/fstab (.fstab). On all subsequent boots, the OS",
+    "  mounts that exact UUID-bound disk at /ntfs even if drive slots change.",
+    "",
+    "SEE ALSO",
+    "  ntfsinfo, ntfsformat, ntfsls, wdid"
+};
+
+/* 12. NTFSINFO MANUAL ENTRY */
+static const char * const doc_ntfsinfo_lines[] = {
+    "NAME",
+    "  ntfsinfo - Display ATA IDENTIFY drive telemetry and NTFS 3.1 volume metadata",
+    "",
+    "SYNOPSIS",
+    "  ntfsinfo",
+    "  disk",
+    "",
+    "DESCRIPTION",
+    "  Prints detailed hardware parameters for the active ATA drive alongside the",
+    "  mounted NTFS 3.1 Volume Boot Record (VBR), cluster size, $MFT Logical",
+    "  Cluster Number (LCN), 64-bit Volume Serial (UUID), and persistent tag.",
+    "",
+    "SEE ALSO",
+    "  blkid, ntfsformat, ntfsls, ntfscat, ntfswrite"
+};
+
+/* 13. NTFSFORMAT MANUAL ENTRY */
+static const char * const doc_ntfsformat_lines[] = {
+    "NAME",
+    "  ntfsformat - Format an ATA block device with a clean NTFS 3.1 filesystem",
+    "",
+    "SYNOPSIS",
+    "  ntfsformat [/dev/sdX | <TAG> | <slot>]",
+    "  mkfs.ntfs [/dev/sdX]",
+    "",
+    "DESCRIPTION",
+    "  Formats the specified ATA drive (or the active drive if omitted) as NTFS 3.1,",
+    "  initializing the VBR, backup VBR, $MFT (system records 0..15), $MFTMirr,",
+    "  $LogFile, $Bitmap, $UpCase, root $I30 index, and $Volume hardware tag.",
+    "",
+    "SEE ALSO",
+    "  blkid, ntfsinfo, ntfsls, ntfswrite"
+};
+
+const struct wdid_entry wdid_doc_blkid = {
+    "blkid", "lsblk", "List detected disks, hardware media tags (VHD/HD/SD) & NTFS UUIDs",
+    doc_blkid_lines, sizeof(doc_blkid_lines) / sizeof(doc_blkid_lines[0])
+};
+
+const struct wdid_entry wdid_doc_ntfsinfo = {
+    "ntfsinfo", "disk", "Display ATA IDENTIFY drive data & NTFS VBR/$MFT status",
+    doc_ntfsinfo_lines, sizeof(doc_ntfsinfo_lines) / sizeof(doc_ntfsinfo_lines[0])
+};
+
+const struct wdid_entry wdid_doc_ntfsformat = {
+    "ntfsformat", "mkfs.ntfs", "Format an ATA drive as NTFS 3.1 (ntfsformat [/dev/sdX])",
+    doc_ntfsformat_lines, sizeof(doc_ntfsformat_lines) / sizeof(doc_ntfsformat_lines[0])
 };

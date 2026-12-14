@@ -10,6 +10,7 @@ static size_t heap_used_bytes = 0;
 static size_t heap_alloc_count = 0;
 static struct heap_block *heap_head = NULL;
 
+/* Initialize 16 MiB kernel heap */
 void heap_init(void) {
     uintptr_t start = ((uintptr_t)&_kernel_end + 0x10000 + 0xFFF) & ~(uintptr_t)0xFFF;
     heap_base = (void *)start;
@@ -26,16 +27,21 @@ void heap_init(void) {
     memset(heap_head->padding, 0, sizeof(heap_head->padding));
 }
 
+/* Allocate 16-byte aligned heap block */
 void *malloc(size_t size) {
-    if (heap_head == NULL || size == 0) {
+    if (heap_head == NULL || size == 0 || size > heap_total_size) {
         return NULL;
     }
 
     size = HEAP_ALIGN(size);
+    if (size == 0 || size > heap_total_size) {
+        return NULL;
+    }
 
     struct heap_block *curr = heap_head;
     while (curr != NULL) {
         if (curr->is_free && curr->size >= size) {
+            /* Split oversized free block */
             if (curr->size >= size + sizeof(struct heap_block) + HEAP_ALIGNMENT) {
                 struct heap_block *rem = (struct heap_block *)((uint8_t *)(curr + 1) + size);
                 rem->magic = HEAP_MAGIC;
@@ -63,6 +69,7 @@ void *malloc(size_t size) {
     return NULL;
 }
 
+/* Free block and coalesce neighbors */
 void free(void *ptr) {
     if (ptr == NULL || heap_base == NULL) {
         return;
@@ -90,25 +97,35 @@ void free(void *ptr) {
         heap_alloc_count--;
     }
 
+    /* Merge with next free block */
     if (block->next != NULL && block->next->is_free) {
-        block->size += sizeof(struct heap_block) + block->next->size;
-        block->next = block->next->next;
+        struct heap_block *nxt = block->next;
+        block->size += sizeof(struct heap_block) + nxt->size;
+        block->next = nxt->next;
+        nxt->magic = 0;
         if (block->next != NULL) {
             block->next->prev = block;
         }
     }
 
+    /* Merge with previous free block */
     if (block->prev != NULL && block->prev->is_free) {
-        block->prev->size += sizeof(struct heap_block) + block->size;
-        block->prev->next = block->next;
+        struct heap_block *prv = block->prev;
+        prv->size += sizeof(struct heap_block) + block->size;
+        prv->next = block->next;
+        block->magic = 0;
         if (block->next != NULL) {
-            block->next->prev = block->prev;
+            block->next->prev = prv;
         }
     }
 }
 
+/* Allocate and zero-initialize array */
 void *calloc(size_t nmemb, size_t size) {
-    if (nmemb != 0 && size > (size_t)-1 / nmemb) {
+    if (nmemb == 0 || size == 0) {
+        return NULL;
+    }
+    if (size > (size_t)-1 / nmemb) {
         return NULL;
     }
     size_t total = nmemb * size;
@@ -119,6 +136,7 @@ void *calloc(size_t nmemb, size_t size) {
     return ptr;
 }
 
+/* Resize existing heap allocation safely */
 void *realloc(void *ptr, size_t size) {
     if (ptr == NULL) {
         return malloc(size);
@@ -127,9 +145,18 @@ void *realloc(void *ptr, size_t size) {
         free(ptr);
         return NULL;
     }
+    if (heap_base == NULL || size > heap_total_size) {
+        return NULL;
+    }
+
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t base = (uintptr_t)heap_base;
+    if (addr < base + sizeof(struct heap_block) || addr >= base + heap_total_size) {
+        return NULL;
+    }
 
     struct heap_block *block = (struct heap_block *)ptr - 1;
-    if (block->magic != HEAP_MAGIC) {
+    if (block->magic != HEAP_MAGIC || block->is_free) {
         return NULL;
     }
 
@@ -172,18 +199,27 @@ uintptr_t heap_get_end_addr(void) {
     return (uintptr_t)heap_base + heap_total_size;
 }
 
+/* Validate allocator correctness and edge cases */
 int heap_self_test(void) {
+    size_t base_used = heap_used_bytes;
+    size_t base_cnt = heap_alloc_count;
+
+    /* Reject zero and overflow allocations */
+    if (malloc(0) != NULL) return 11;
+    if (malloc((size_t)-1) != NULL) return 12;
+    if (calloc((size_t)-1, 2) != NULL) return 13;
+
     uint8_t *p1 = (uint8_t *)malloc(64);
-    if (p1 == NULL) return 1;
+    if (p1 == NULL || ((uintptr_t)p1 & 15U) != 0) return 1;
 
     uint8_t *p2 = (uint8_t *)malloc(256);
-    if (p2 == NULL) {
+    if (p2 == NULL || ((uintptr_t)p2 & 15U) != 0) {
         free(p1);
         return 2;
     }
 
     uint8_t *p3 = (uint8_t *)malloc(1024);
-    if (p3 == NULL) {
+    if (p3 == NULL || ((uintptr_t)p3 & 15U) != 0) {
         free(p1);
         free(p2);
         return 3;
@@ -212,6 +248,7 @@ int heap_self_test(void) {
         }
     }
 
+    /* Verify calloc zero-initialization */
     uint32_t *p4 = (uint32_t *)calloc(32, sizeof(uint32_t));
     if (p4 == NULL) {
         free(p1); free(p2); free(p3);
@@ -224,6 +261,7 @@ int heap_self_test(void) {
         }
     }
 
+    /* Verify realloc grow and shrink */
     uint8_t *p1_expanded = (uint8_t *)realloc(p1, 128);
     if (p1_expanded == NULL) {
         free(p1); free(p2); free(p3); free(p4);
@@ -235,11 +273,37 @@ int heap_self_test(void) {
             return 10;
         }
     }
+    uint8_t *p1_shrunk = (uint8_t *)realloc(p1_expanded, 32);
+    if (p1_shrunk != p1_expanded) {
+        free(p1_expanded); free(p2); free(p3); free(p4);
+        return 14;
+    }
 
-    free(p1_expanded);
+    /* Verify double-free and freed-realloc guard */
     free(p2);
+    free(p2);
+    if (realloc(p2, 64) != NULL) {
+        free(p1_shrunk); free(p3); free(p4);
+        return 15;
+    }
+
+    /* Free remaining blocks in interleaved order */
     free(p3);
+    free(p1_shrunk);
     free(p4);
+
+    /* Verify coalescing restored original counters */
+    if (heap_used_bytes != base_used || heap_alloc_count != base_cnt) {
+        return 16;
+    }
+
+    /* Verify realloc(NULL, size) behaves like malloc */
+    void *p5 = realloc(NULL, 48);
+    if (p5 == NULL) return 17;
+    if (realloc(p5, 0) != NULL) return 18;
+    if (heap_used_bytes != base_used || heap_alloc_count != base_cnt) {
+        return 19;
+    }
 
     return 0;
 }

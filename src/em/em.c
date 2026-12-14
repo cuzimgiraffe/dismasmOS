@@ -1,385 +1,978 @@
 #include "em.h"
+#include "compasm.h"
 #include "vga.h"
 #include "kbd.h"
 #include "fs.h"
 #include "string.h"
 #include "types.h"
 
-#define EM_BUF_SIZE 2048
-#define EM_TEXT_ROWS 23
-#define EM_STATUS_ROW 23
-#define EM_CMD_ROW 24
+/* Lightweight syntax-highlighting full-screen editor */
 
-#define MODE_EDIT 0
-#define MODE_COMMAND 1
+#define EM_BUF_SIZE     FS_MAX_FILESIZE
+#define EM_TEXT_ROWS    23
+#define EM_STATUS_ROW   23
+#define EM_CMD_ROW      24
+#define EM_GUTTER_W     5   /* Line number gutter width */
+#define EM_TEXT_COLS    (VGA_WIDTH - EM_GUTTER_W)
+
+#define MODE_EDIT       0
+#define MODE_COMMAND    1
 
 enum em_file_type {
-    FT_GENERIC = 0,
-    FT_BASH,
+    FT_TXT = 0,
+    FT_ASM,
     FT_PYTHON,
+    FT_SYS,
+    FT_BASH,
     FT_MARKDOWN
 };
 
 static char buffer[EM_BUF_SIZE];
 static size_t buf_len = 0;
 static size_t cursor_pos = 0;
+static int scroll_line = 0;
+static int scroll_col = 0;
 static int mode = MODE_EDIT;
-static int cur_file_type = FT_GENERIC;
-static char cmd_buf[32];
+static int cur_file_type = FT_TXT;
+static int is_dirty = 0;
+static char cmd_buf[48];
 static size_t cmd_len = 0;
 static char msg_buf[80];
+static int msg_is_err = 0;
 static const char *cur_filename = NULL;
 
-/* 1. Bash Shell Scripting Dictionary */
-static const char *dict_bash[] = {
-    /* Builtins & Keywords */
-    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until",
-    "do", "done", "in", "function", "time", "echo", "printf", "read", "cd", "pwd",
-    "set", "unset", "export", "alias", "unalias", "source", "exec", "trap", "eval",
-    "shift", "exit", "return", "declare", "typeset", "local", "readonly", "shopt",
-    "test", "true", "false", "builtin", "command", "type", "hash", "bind", "help",
-    "let", "complete", "compgen", "mapfile", "readarray", "enable", "disown", "suspend",
-    "times", "umask", "wait", "kill", "bg", "fg", "jobs", "fc", "history",
-    /* Coreutils & UNIX CLI */
-    "cat", "grep", "sed", "awk", "cut", "sort", "uniq", "wc", "tr", "tee", "head", "tail",
-    "find", "xargs", "chmod", "chown", "chgrp", "mkdir", "rmdir", "cp", "mv", "rm",
-    "touch", "ln", "ls", "lsf", "ps", "top", "df", "du", "free", "sleep", "which",
-    "whereis", "curl", "wget", "tar", "gzip", "gunzip", "zip", "unzip", "uname",
-    "whoami", "id", "date", "basename", "dirname", "diff", "patch", "sudo", "su",
-    "apt", "yum", "git", "make", "clear", "env", "ssh", "scp", "rsync", "ping",
-    "systemctl", "reboot", "shutdown", "dmesg", "service", "makedir", "changes",
-    /* Variables & Environment */
-    "path", "home", "user", "shell", "term", "lang", "ifs", "reply", "args", "status",
-    "stdin", "stdout", "stderr", "null", "pipe", "stream", "script", "file", "dir",
-    "var", "name", "val", "value", "count", "line", "text", "string", "num", "loop",
-    "item", "key", "flag", "opt", "option", "param", "error", "log", "temp", "tmp",
-    "bin", "usr", "etc", "dev", "proc", "sys",
+static struct compasm_diag_report live_diag;
+
+/* Read-only syntax keyword tables */
+
+static const char * const kw_asm_mnem[] = {
+    "mov", "lea", "xchg", "movzx", "movsx", "movsxd",
+    "add", "sub", "adc", "sbb", "and", "or", "xor", "cmp", "test",
+    "inc", "dec", "neg", "not", "mul", "imul", "div", "idiv",
+    "rol", "ror", "shl", "sal", "shr", "sar",
+    "push", "pop", "jmp", "call", "ret", "loop", "nop", "int", "syscall",
+    "jo", "jno", "jb", "jc", "jnae", "jae", "jnb", "jnc",
+    "je", "jz", "jne", "jnz", "jbe", "jna", "ja", "jnbe",
+    "js", "jns", "jp", "jpe", "jnp", "jpo", "jl", "jnge",
+    "jge", "jnl", "jle", "jng", "jg", "jnle",
+    "rdtsc", "cpuid", "cbw", "cwde", "cdqe", "cqo",
+    "clc", "stc", "cld", "std", "cli", "sti", "hlt", "pause",
+    "rep", "movsb", "movsw", "stosb", "stosw", "lodsb", "insw", "outsw",
     NULL
 };
 
-/* 2. Python Language Dictionary */
-static const char *dict_python[] = {
-    /* Keywords */
-    "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
-    "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
-    "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
-    "return", "try", "while", "with", "yield", "true", "false", "none", "match", "case",
-    /* Builtins & Common Methods */
-    "print", "len", "range", "str", "int", "float", "list", "dict", "set", "tuple",
-    "bool", "bytes", "type", "object", "input", "open", "read", "write", "close",
-    "seek", "tell", "readline", "readlines", "append", "extend", "insert", "remove",
-    "pop", "clear", "index", "count", "sort", "reverse", "copy", "keys", "values",
-    "items", "get", "update", "split", "join", "strip", "lstrip", "rstrip", "replace",
-    "find", "format", "lower", "upper", "title", "startswith", "endswith", "encode",
-    "decode", "sum", "min", "max", "abs", "round", "pow", "enumerate", "zip", "map",
-    "filter", "sorted", "reversed", "all", "any", "isinstance", "issubclass", "super",
-    "self", "cls", "init", "main", "repr", "iter", "next", "dir", "help", "vars",
-    "callable", "hasattr", "getattr", "setattr", "delattr", "property",
-    /* Exceptions & Modules */
-    "exception", "error", "valueerror", "typeerror", "indexerror", "keyerror",
-    "ioerror", "oserror", "runtimeerror", "syntaxerror", "attributeerror",
-    "nameerror", "importerror", "keyboardinterrupt", "sys", "os", "math", "re",
-    "json", "time", "datetime", "random", "path", "collections", "itertools",
-    "functools", "typing", "optional", "union", "subprocess", "argparse", "logging",
-    "unittest", "threading", "socket",
-    /* Common Identifiers */
-    "data", "item", "result", "results", "response", "payload", "buffer", "stream",
-    "chunk", "config", "params", "args", "kwargs", "target", "source", "node",
-    "tree", "table", "column", "row", "size", "length", "total", "valid", "invalid",
-    "success", "failure", "debug", "info", "warn", "warning",
+static const char * const kw_asm_reg[] = {
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+    "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w",
+    "al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl",
+    "ah", "bh", "ch", "dh",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+    "rip", "eip", "rflags", "eflags", "cr0", "cr2", "cr3", "cr4",
     NULL
 };
 
-/* 3. Markdown Documentation Dictionary */
-static const char *dict_markdown[] = {
-    /* Document & Formatting Vocabulary */
-    "markdown", "heading", "header", "subheading", "title", "summary", "abstract",
-    "overview", "architecture", "specification", "specifications", "implementation",
-    "manual", "reference", "references", "guide", "guidelines", "changelog", "changes",
-    "features", "usage", "installation", "requirements", "prerequisites", "setup",
-    "configuration", "build", "compile", "running", "run", "test", "tests", "testing",
-    "benchmark", "license", "contributing", "author", "version", "release", "notes",
-    "description", "details", "example", "examples", "sample", "code", "syntax",
-    "table", "tables", "list", "lists", "link", "links", "url", "image", "images",
-    "badge", "badges", "quote", "quotes", "blockquote", "block", "blocks", "codeblock",
-    "inline", "bold", "italic", "strikethrough", "section", "sections", "subsection",
-    "item", "items", "bullet", "numbered", "task", "tasks", "todo", "warning", "note",
-    "tip", "important", "caution", "notice", "output", "input", "parameter", "parameters",
-    "argument", "arguments", "status", "error", "result", "command", "commands",
-    "terminal", "console", "shell", "bash", "python", "commit", "push", "pull",
-    "branch", "repo", "repository", "github", "git", "text", "file", "files",
-    "directory", "project", "system", "readme", "doc", "docs", "documentation",
-    "api", "cli", "web", "server", "client", "platform", "kernel", "hardware",
-    "software", "memory", "cpu", "device", "driver", "process", "thread", "network",
-    "packet", "payload", "buffer", "byte", "bytes", "bit", "bits", "kib", "mib", "gib",
-    "ram", "rom", "vga", "bios", "boot", "bootloader", "grub", "entry", "registers",
-    "assembly", "source", "binary", "target", "default", "active", "enabled",
-    "disabled", "passed", "check", "checklist", "verified", "step", "steps", "stage",
-    "stages", "module", "modules", "library", "package", "dependency", "dependencies",
-    "standard", "format", "layout", "report", "performance", "clean", "update",
-    "fixed", "removed", "added",
+static const char * const kw_asm_dir[] = {
+    "section", "segment", "global", "extern", "bits", "default", "equ",
+    "db", "dw", "dd", "dq", "resb", "resw", "resd", "resq", "times",
+    "byte", "word", "dword", "qword", "ptr", "rel", "align",
+    ".text", ".data", ".rodata", ".bss", ".code", ".global", ".globl",
+    ".extern", ".align", ".quad", ".word", ".byte", "%define",
     NULL
 };
 
-/* 4. C & Kernel System Dictionary */
-static const char *dict_c_system[] = {
-    "int", "char", "void", "return", "if", "else", "while", "for", "include", "define",
-    "struct", "main", "static", "const", "unsigned", "signed", "sizeof", "typedef", "extern",
-    "auto", "break", "continue", "default", "do", "double", "enum", "float", "goto", "long",
-    "short", "switch", "union", "volatile", "case", "asm", "multiboot", "entry", "section",
-    "align", "global", "type", "skip", "quad", "word", "byte", "vga", "pic", "idt", "gdt",
-    "kbd", "io", "proc", "fs", "service", "prf", "memrep",
+static const char * const kw_py_kw[] = {
+    "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from",
+    "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
+    "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    "match", "case",
     NULL
 };
 
-/* 5. Common Multilingual Words (English & German) */
-static const char *dict_common[] = {
-    "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for", "not",
-    "on", "with", "he", "as", "you", "do", "at", "this", "but", "his", "by", "from",
-    "they", "we", "say", "her", "she", "or", "an", "will", "my", "one", "all", "would",
-    "there", "their", "what", "so", "up", "out", "about", "who", "get", "which", "go",
-    "me", "when", "make", "can", "like", "time", "no", "just", "him", "know", "take",
-    "people", "into", "year", "your", "good", "some", "could", "them", "see", "other",
-    "than", "then", "now", "look", "only", "come", "its", "over", "think", "also",
-    "back", "after", "use", "two", "how", "our", "work", "first", "well", "way", "even",
-    "new", "want", "because", "any", "these", "give", "day", "most", "us", "root",
-    "der", "die", "das", "und", "ist", "in", "den", "von", "zu", "mit", "sich", "des",
-    "auf", "fuer", "im", "dem", "nicht", "ein", "eine", "einer", "eines", "einem", "einen",
-    "als", "auch", "es", "an", "werden", "aus", "er", "hat", "dass", "sie", "nach",
-    "wird", "bei", "um", "am", "sind", "noch", "wie", "ueber", "wir", "war", "hier",
-    "hallo", "welt", "datei", "zeile", "speichern", "ende", "fehler", "neu", "bit",
-    "prozesse", "prozess", "ja", "nein", "gut", "sehr", "mehr", "immer", "wenn", "dann",
-    "nur", "alle", "kann", "man", "dazu", "machen", "sehen", "zeigen", "unter", "oben",
+static const char * const kw_py_const[] = {
+    "True", "False", "None", "self", "cls",
     NULL
 };
 
-static void detect_file_type(void) {
-    cur_file_type = FT_GENERIC;
-    if (!cur_filename) {
-        return;
-    }
+static const char * const kw_py_builtin[] = {
+    "print", "len", "range", "str", "int", "float", "list", "dict", "set",
+    "tuple", "bool", "bytes", "type", "object", "input", "open", "abs",
+    "min", "max", "sum", "round", "pow", "enumerate", "zip", "map", "filter",
+    "sorted", "reversed", "all", "any", "isinstance", "issubclass", "super",
+    "chr", "ord", "hex", "bin", "oct", "id", "dir", "help", "repr", "iter",
+    "next", "hasattr", "getattr", "setattr", "Exception", "ValueError",
+    "TypeError", "KeyError", "IndexError", "RuntimeError", "OSError",
+    NULL
+};
 
-    size_t len = strlen(cur_filename);
+static const char * const kw_sys_key[] = {
+    "set", "menuentry", "multiboot", "boot", "alias", "export",
+    "UUID", "LABEL", "ENTRY", "SECTIONS", "ALIGN", "KEEP",
+    "ramfs", "ntfs", "ext4", "tmpfs", "proc", "sysfs",
+    NULL
+};
 
-    /* Extension analysis */
-    if (len >= 3 && strcmp(cur_filename + len - 3, ".sh") == 0) {
-        cur_file_type = FT_BASH;
-        return;
-    }
-    if (len >= 5 && strcmp(cur_filename + len - 5, ".bash") == 0) {
-        cur_file_type = FT_BASH;
-        return;
-    }
-    if (strstr(cur_filename, "sh.cfg") || strstr(cur_filename, "aliases") || strstr(cur_filename, "motd")) {
-        cur_file_type = FT_BASH;
-        return;
-    }
+static const char * const kw_sys_val[] = {
+    "ON", "OFF", "ENABLED", "DISABLED", "TRUE", "FALSE", "DEFAULT",
+    "AUTO", "NONE", "YES", "NO", "rw", "ro", "sync", "relatime",
+    "flush_ext", "T", "D", "B", "R", "U",
+    NULL
+};
 
-    if (len >= 3 && strcmp(cur_filename + len - 3, ".py") == 0) {
-        cur_file_type = FT_PYTHON;
-        return;
-    }
-    if (len >= 4 && strcmp(cur_filename + len - 4, ".pyw") == 0) {
-        cur_file_type = FT_PYTHON;
-        return;
-    }
+static const char * const kw_bash_kw[] = {
+    "if", "then", "else", "elif", "fi", "case", "esac", "for", "while",
+    "until", "do", "done", "in", "function", "echo", "printf", "read",
+    "cd", "pwd", "set", "unset", "export", "alias", "source", "exec",
+    "exit", "return", "local", "true", "false", "test", "cat", "grep",
+    "lsf", "makedir", "touch", "rm", "em", "compasm", "clear", "wdid",
+    NULL
+};
 
-    if (len >= 3 && strcmp(cur_filename + len - 3, ".md") == 0) {
-        cur_file_type = FT_MARKDOWN;
-        return;
-    }
-    if (len >= 9 && strcmp(cur_filename + len - 9, ".markdown") == 0) {
-        cur_file_type = FT_MARKDOWN;
-        return;
-    }
-    if (strstr(cur_filename, "README") || strstr(cur_filename, "readme") ||
-        strstr(cur_filename, "CHANGES") || strstr(cur_filename, "changes")) {
-        cur_file_type = FT_MARKDOWN;
-        return;
-    }
+/* Character and string helpers */
 
-    /* Content shebang inspection */
-    if (buf_len >= 2 && buffer[0] == '#' && buffer[1] == '!') {
-        if (strstr(buffer, "bash") || strstr(buffer, "sh")) {
-            cur_file_type = FT_BASH;
-            return;
-        }
-        if (strstr(buffer, "python")) {
-            cur_file_type = FT_PYTHON;
-            return;
-        }
+static int is_dig(char c) { return (c >= '0' && c <= '9'); }
+static int is_hex(char c) { return is_dig(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int is_id_c(char c) { return isalpha(c) || is_dig(c) || c == '_'; }
+
+static int str_eq_ci(const char *a, size_t alen, const char *b) {
+    size_t i = 0;
+    while (i < alen && b[i] != '\0') {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
+        i++;
     }
+    return (i == alen && b[i] == '\0');
 }
 
-static int is_word_char(char c) {
-    return isalpha(c);
+static int str_eq_cs(const char *a, size_t alen, const char *b) {
+    size_t i = 0;
+    while (i < alen && b[i] != '\0') {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return (i == alen && b[i] == '\0');
 }
 
-static int is_in_dict(const char *w, const char **d) {
-    if (!d) return 0;
-    for (size_t i = 0; d[i] != NULL; i++) {
-        if (strcmp(w, d[i]) == 0) {
-            return 1;
-        }
+static int in_list_ci(const char *tok, size_t len, const char * const *list) {
+    for (size_t i = 0; list[i] != NULL; i++) {
+        if (str_eq_ci(tok, len, list[i])) return 1;
     }
     return 0;
 }
 
-static int is_typo(const char *w, size_t len) {
-    if (len < 2 || len >= 32) {
-        return 0;
+static int in_list_cs(const char *tok, size_t len, const char * const *list) {
+    for (size_t i = 0; list[i] != NULL; i++) {
+        if (str_eq_cs(tok, len, list[i])) return 1;
     }
-    char lower[32];
-    for (size_t i = 0; i < len; i++) {
-        lower[i] = (char)tolower(w[i]);
-    }
-    lower[len] = '\0';
+    return 0;
+}
 
-    /* Common multilingual vocabulary */
-    if (is_in_dict(lower, dict_common)) {
-        return 0;
-    }
-
-    /* Grammar-specific syntax dictionaries */
-    if (cur_file_type == FT_BASH) {
-        if (is_in_dict(lower, dict_bash)) return 0;
-    } else if (cur_file_type == FT_PYTHON) {
-        if (is_in_dict(lower, dict_python)) return 0;
-    } else if (cur_file_type == FT_MARKDOWN) {
-        if (is_in_dict(lower, dict_markdown)) return 0;
-    }
-
-    /* C and system terms */
-    if (is_in_dict(lower, dict_c_system)) {
-        return 0;
-    }
-
-    /* Fallback cross-dictionary match for generic text files */
-    if (cur_file_type == FT_GENERIC) {
-        if (is_in_dict(lower, dict_bash) ||
-            is_in_dict(lower, dict_python) ||
-            is_in_dict(lower, dict_markdown)) {
-            return 0;
-        }
-    }
-
-    return 1;
+static int ends_with_ci(const char *s, const char *suffix) {
+    size_t slen = strlen(s);
+    size_t xlen = strlen(suffix);
+    if (slen < xlen) return 0;
+    return str_eq_ci(s + slen - xlen, xlen, suffix);
 }
 
 static void draw_cell(size_t col, size_t row, char c, uint8_t fg, uint8_t bg) {
-    if (col >= VGA_WIDTH || row >= VGA_HEIGHT) {
-        return;
-    }
+    if (col >= VGA_WIDTH || row >= VGA_HEIGHT) return;
     volatile uint16_t *vga = (volatile uint16_t *)0xB8000;
     uint8_t attr = (uint8_t)(fg | (bg << 4));
     vga[row * VGA_WIDTH + col] = (uint16_t)(uint8_t)c | ((uint16_t)attr << 8);
 }
 
-static void get_cursor_row_col(size_t *out_row, size_t *out_col) {
-    size_t r = 0;
-    size_t c = 0;
-    for (size_t i = 0; i < cursor_pos && i < buf_len; i++) {
-        if (buffer[i] == '\n') {
-            r++;
-            c = 0;
-        } else {
-            c++;
-            if (c >= VGA_WIDTH) {
-                c = 0;
-                r++;
-            }
+static const char *ft_label(int ft) {
+    switch (ft) {
+        case FT_ASM:      return "ASM";
+        case FT_PYTHON:   return "PY";
+        case FT_SYS:      return "SYS";
+        case FT_BASH:     return "SH";
+        case FT_MARKDOWN: return "MD";
+        default:          return "TXT";
+    }
+}
+
+static void detect_file_type(void) {
+    cur_file_type = FT_TXT;
+    if (!cur_filename) return;
+
+    /* Match assembly source files */
+    if (ends_with_ci(cur_filename, ".asm") || ends_with_ci(cur_filename, ".s") ||
+        ends_with_ci(cur_filename, ".inc") || ends_with_ci(cur_filename, ".nasm")) {
+        cur_file_type = FT_ASM;
+        return;
+    }
+
+    /* Match Python source files */
+    if (ends_with_ci(cur_filename, ".py") || ends_with_ci(cur_filename, ".pyw")) {
+        cur_file_type = FT_PYTHON;
+        return;
+    }
+
+    /* Match shell script files */
+    if (ends_with_ci(cur_filename, ".sh") || ends_with_ci(cur_filename, ".bash")) {
+        cur_file_type = FT_BASH;
+        return;
+    }
+
+    /* Match Markdown documentation files */
+    if (ends_with_ci(cur_filename, ".md") || ends_with_ci(cur_filename, ".markdown") ||
+        strstr(cur_filename, "README") || strstr(cur_filename, "readme") ||
+        strstr(cur_filename, "CHANGES") || strstr(cur_filename, "changes")) {
+        cur_file_type = FT_MARKDOWN;
+        return;
+    }
+
+    /* Match system and config files */
+    if (ends_with_ci(cur_filename, ".cfg") || ends_with_ci(cur_filename, ".conf") ||
+        ends_with_ci(cur_filename, ".ini") || ends_with_ci(cur_filename, ".sys") ||
+        ends_with_ci(cur_filename, ".map") || ends_with_ci(cur_filename, ".ld") ||
+        ends_with_ci(cur_filename, ".prf") ||
+        strstr(cur_filename, "fstab") || strstr(cur_filename, "os-release") ||
+        strstr(cur_filename, "hostname") || strstr(cur_filename, "aliases") ||
+        strstr(cur_filename, "motd") ||
+        strncmp(cur_filename, "/boot/", 6) == 0 ||
+        strncmp(cur_filename, "/krnl/", 6) == 0 ||
+        strncmp(cur_filename, "/etc/", 5) == 0 ||
+        strncmp(cur_filename, "/shell/", 7) == 0) {
+        cur_file_type = FT_SYS;
+        return;
+    }
+
+    /* Match plain text files */
+    if (ends_with_ci(cur_filename, ".txt") || ends_with_ci(cur_filename, ".log") ||
+        ends_with_ci(cur_filename, ".note")) {
+        cur_file_type = FT_TXT;
+        return;
+    }
+
+    /* Detect script shebang line */
+    if (buf_len >= 2 && buffer[0] == '#' && buffer[1] == '!') {
+        if (strstr(buffer, "python")) { cur_file_type = FT_PYTHON; return; }
+        if (strstr(buffer, "bash") || strstr(buffer, "sh")) { cur_file_type = FT_BASH; return; }
+    }
+}
+
+/* Live syntax diagnostics engine */
+
+static void diag_add(int line, const char *msg) {
+    if (live_diag.error_count >= COMPASM_MAX_ERRORS) return;
+    for (int i = 0; i < live_diag.error_count; i++) {
+        if (live_diag.errors[i].line == line) return;
+    }
+    struct compasm_error *e = &live_diag.errors[live_diag.error_count++];
+    e->line = line;
+    strncpy(e->msg, msg, COMPASM_ERR_MSG_LEN - 1);
+    e->msg[COMPASM_ERR_MSG_LEN - 1] = '\0';
+}
+
+static const char *get_line_error(int line_1based) {
+    for (int i = 0; i < live_diag.error_count; i++) {
+        if (live_diag.errors[i].line == line_1based) {
+            return live_diag.errors[i].msg;
         }
     }
-    *out_row = r;
-    *out_col = c;
+    return NULL;
+}
+
+static void check_python_errors(void) {
+    int line = 1;
+    size_t pos = 0;
+    while (pos <= buf_len) {
+        size_t start = pos;
+        while (pos < buf_len && buffer[pos] != '\n') pos++;
+        size_t len = pos - start;
+
+        /* Trim leading and trailing whitespace */
+        size_t a = start;
+        while (a < start + len && (buffer[a] == ' ' || buffer[a] == '\t')) a++;
+        size_t b = start + len;
+        while (b > a && (buffer[b - 1] == ' ' || buffer[b - 1] == '\t' || buffer[b - 1] == '\r')) b--;
+
+        if (a < b && buffer[a] != '#') {
+            int sq = 0, dq = 0;
+            int par = 0, brk = 0, brc = 0;
+            size_t code_end = a;
+            for (size_t i = a; i < b; i++) {
+                char c = buffer[i];
+                if (c == '\\' && (sq || dq) && i + 1 < b) { i++; code_end = i + 1; continue; }
+                if (c == '\'' && !dq) sq = !sq;
+                else if (c == '"' && !sq) dq = !dq;
+                else if (!sq && !dq) {
+                    if (c == '#') break;
+                    if (c == '(') par++; else if (c == ')') par--;
+                    else if (c == '[') brk++; else if (c == ']') brk--;
+                    else if (c == '{') brc++; else if (c == '}') brc--;
+                }
+                if (c != ' ' && c != '\t') code_end = i + 1;
+            }
+            if (sq || dq) {
+                diag_add(line, "unterminated string literal");
+            } else if (par < 0 || brk < 0 || brc < 0) {
+                diag_add(line, "unexpected closing bracket");
+            } else if (par > 0 || brk > 0 || brc > 0) {
+                diag_add(line, "unclosed bracket on line");
+            } else {
+                /* Check block header trailing colon */
+                size_t wlen = 0;
+                while (a + wlen < code_end && is_id_c(buffer[a + wlen])) wlen++;
+                static const char * const blk[] = {
+                    "def", "class", "if", "elif", "else", "for", "while",
+                    "try", "except", "finally", "with", NULL
+                };
+                if (wlen > 0 && in_list_cs(buffer + a, wlen, blk) &&
+                    (a + wlen == code_end || buffer[a + wlen] == ' ' || buffer[a + wlen] == '(' || buffer[a + wlen] == ':')) {
+                    if (code_end == a || buffer[code_end - 1] != ':') {
+                        diag_add(line, "expected ':' at end of Python block header");
+                    }
+                }
+            }
+        }
+
+        if (pos >= buf_len) break;
+        pos++;
+        line++;
+    }
+}
+
+static void check_sys_or_bash_errors(void) {
+    int line = 1;
+    size_t pos = 0;
+    int brace_depth = 0;
+    int last_open_brace_line = 0;
+
+    while (pos <= buf_len) {
+        size_t start = pos;
+        while (pos < buf_len && buffer[pos] != '\n') pos++;
+        size_t len = pos - start;
+
+        size_t a = start;
+        while (a < start + len && (buffer[a] == ' ' || buffer[a] == '\t')) a++;
+        size_t b = start + len;
+        while (b > a && (buffer[b - 1] == ' ' || buffer[b - 1] == '\t' || buffer[b - 1] == '\r')) b--;
+
+        if (a < b && buffer[a] != '#' && !(cur_file_type == FT_SYS && buffer[a] == ';')) {
+            int sq = 0, dq = 0;
+            for (size_t i = a; i < b; i++) {
+                char c = buffer[i];
+                if (c == '\\' && dq && i + 1 < b) { i++; continue; }
+                if (c == '\'' && !dq) sq = !sq;
+                else if (c == '"' && !sq) dq = !dq;
+                else if (!sq && !dq) {
+                    if (c == '#') break;
+                    if (c == '{') { brace_depth++; last_open_brace_line = line; }
+                    else if (c == '}') {
+                        brace_depth--;
+                        if (brace_depth < 0) {
+                            diag_add(line, "unexpected closing '}'");
+                            brace_depth = 0;
+                        }
+                    }
+                }
+            }
+            if (sq || dq) {
+                diag_add(line, "unterminated quote");
+            } else if (cur_file_type == FT_SYS && buffer[a] == '[' && buffer[b - 1] != ']') {
+                diag_add(line, "unclosed section header '[...]'");
+            } else if (cur_file_type == FT_SYS && buffer[b - 1] == '=' && b > a + 1) {
+                diag_add(line, "missing value after '='");
+            }
+        }
+
+        if (pos >= buf_len) break;
+        pos++;
+        line++;
+    }
+    if (brace_depth > 0 && last_open_brace_line > 0) {
+        diag_add(last_open_brace_line, "unclosed '{' block");
+    }
+}
+
+static void refresh_diagnostics(void) {
+    memset(&live_diag, 0, sizeof(live_diag));
+    if (cur_file_type == FT_ASM) {
+        compasm_check_buffer(cur_filename, buffer, buf_len, &live_diag);
+    } else if (cur_file_type == FT_PYTHON) {
+        check_python_errors();
+    } else if (cur_file_type == FT_SYS || cur_file_type == FT_BASH) {
+        check_sys_or_bash_errors();
+    }
+}
+
+/* Cursor and line metrics */
+
+static int count_total_lines(void) {
+    int lines = 1;
+    for (size_t i = 0; i < buf_len; i++) {
+        if (buffer[i] == '\n') lines++;
+    }
+    return lines;
+}
+
+static void get_cursor_line_col(int *out_line, int *out_col) {
+    int line = 0;
+    int col = 0;
+    for (size_t i = 0; i < cursor_pos && i < buf_len; i++) {
+        if (buffer[i] == '\n') {
+            line++;
+            col = 0;
+        } else {
+            col++;
+        }
+    }
+    *out_line = line;
+    *out_col = col;
+}
+
+static void goto_line_1based(int target_line) {
+    if (target_line < 1) target_line = 1;
+    int line = 1;
+    size_t pos = 0;
+    while (pos < buf_len && line < target_line) {
+        if (buffer[pos] == '\n') line++;
+        pos++;
+    }
+    cursor_pos = pos;
+}
+
+static void ensure_cursor_visible(void) {
+    int cur_l = 0, cur_c = 0;
+    get_cursor_line_col(&cur_l, &cur_c);
+
+    if (cur_l < scroll_line) {
+        scroll_line = cur_l;
+    } else if (cur_l >= scroll_line + EM_TEXT_ROWS) {
+        scroll_line = cur_l - EM_TEXT_ROWS + 1;
+    }
+    if (scroll_line < 0) scroll_line = 0;
+
+    if (cur_c < scroll_col) {
+        scroll_col = cur_c;
+    } else if (cur_c >= scroll_col + EM_TEXT_COLS) {
+        scroll_col = cur_c - EM_TEXT_COLS + 1;
+    }
+    if (scroll_col < 0) scroll_col = 0;
+}
+
+/* Per-line syntax highlighter */
+
+static void highlight_line(const char *s, size_t len, uint8_t *fg_out, int is_err_line) {
+    uint8_t base_fg = VGA_COLOR_WHITE;
+    for (size_t i = 0; i < len; i++) fg_out[i] = base_fg;
+
+    /* Choose palette for row background */
+    uint8_t c_comment  = is_err_line ? VGA_COLOR_LIGHT_GREY  : VGA_COLOR_DARK_GREY;
+    uint8_t c_keyword  = is_err_line ? VGA_COLOR_LIGHT_CYAN  : VGA_COLOR_LIGHT_CYAN;
+    uint8_t c_reg      = is_err_line ? VGA_COLOR_YELLOW      : VGA_COLOR_YELLOW;
+    uint8_t c_dir      = is_err_line ? VGA_COLOR_WHITE       : VGA_COLOR_LIGHT_MAGENTA;
+    uint8_t c_string   = is_err_line ? VGA_COLOR_LIGHT_GREEN : VGA_COLOR_LIGHT_GREEN;
+    uint8_t c_number   = is_err_line ? VGA_COLOR_YELLOW      : VGA_COLOR_CYAN;
+    uint8_t c_label    = is_err_line ? VGA_COLOR_LIGHT_GREEN : VGA_COLOR_LIGHT_GREEN;
+    uint8_t c_punct    = is_err_line ? VGA_COLOR_LIGHT_GREY  : VGA_COLOR_LIGHT_GREY;
+    uint8_t c_path     = is_err_line ? VGA_COLOR_LIGHT_CYAN  : VGA_COLOR_LIGHT_BLUE;
+
+    /* Highlight assembly syntax */
+    if (cur_file_type == FT_ASM) {
+        size_t i = 0;
+        while (i < len) {
+            char ch = s[i];
+            /* Highlight ASM line comments */
+            if (ch == ';' || ch == '#' || (ch == '/' && i + 1 < len && s[i + 1] == '/')) {
+                for (; i < len; i++) fg_out[i] = c_comment;
+                break;
+            }
+            /* Highlight string or char literal */
+            if (ch == '"' || ch == '\'') {
+                char q = ch;
+                fg_out[i++] = c_string;
+                while (i < len) {
+                    if (s[i] == '\\' && i + 1 < len) {
+                        fg_out[i++] = c_string;
+                        fg_out[i++] = c_string;
+                        continue;
+                    }
+                    fg_out[i] = c_string;
+                    if (s[i++] == q) break;
+                }
+                continue;
+            }
+            /* Highlight numeric literals */
+            if (is_dig(ch)) {
+                size_t st = i;
+                if (ch == '0' && i + 1 < len && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+                    i += 2;
+                    while (i < len && is_hex(s[i])) i++;
+                } else if (ch == '0' && i + 1 < len && (s[i + 1] == 'b' || s[i + 1] == 'B')) {
+                    i += 2;
+                    while (i < len && (s[i] == '0' || s[i] == '1' || s[i] == '_')) i++;
+                } else {
+                    while (i < len && is_hex(s[i])) i++;
+                    if (i < len && (s[i] == 'h' || s[i] == 'H')) i++;
+                }
+                for (size_t k = st; k < i; k++) fg_out[k] = c_number;
+                continue;
+            }
+            /* Highlight keywords, registers, and labels */
+            if (isalpha(ch) || ch == '_' || ch == '.' || ch == '%') {
+                size_t st = i;
+                i++;
+                while (i < len && (is_id_c(s[i]) || s[i] == '.')) i++;
+                size_t wlen = i - st;
+                uint8_t col = VGA_COLOR_WHITE;
+                if (i < len && s[i] == ':') {
+                    col = c_label;
+                    fg_out[i] = c_punct;
+                } else if (in_list_ci(s + st, wlen, kw_asm_dir)) {
+                    col = c_dir;
+                } else if (in_list_ci(s + st, wlen, kw_asm_reg)) {
+                    col = c_reg;
+                } else if (in_list_ci(s + st, wlen, kw_asm_mnem)) {
+                    col = c_keyword;
+                }
+                for (size_t k = st; k < i; k++) fg_out[k] = col;
+                continue;
+            }
+            if (ch == '[' || ch == ']' || ch == ',' || ch == ':' || ch == '+' || ch == '-' || ch == '*' || ch == '$') {
+                fg_out[i] = c_punct;
+            }
+            i++;
+        }
+        return;
+    }
+
+    /* Highlight Python syntax */
+    if (cur_file_type == FT_PYTHON) {
+        size_t i = 0;
+        while (i < len) {
+            char ch = s[i];
+            if (ch == '#') {
+                for (; i < len; i++) fg_out[i] = c_comment;
+                break;
+            }
+            if (ch == '@') {
+                size_t st = i++;
+                while (i < len && (is_id_c(s[i]) || s[i] == '.')) i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_dir;
+                continue;
+            }
+            if (ch == '"' || ch == '\'') {
+                char q = ch;
+                fg_out[i++] = c_string;
+                while (i < len) {
+                    if (s[i] == '\\' && i + 1 < len) {
+                        fg_out[i++] = c_string;
+                        fg_out[i++] = c_string;
+                        continue;
+                    }
+                    fg_out[i] = c_string;
+                    if (s[i++] == q) break;
+                }
+                continue;
+            }
+            if (is_dig(ch)) {
+                size_t st = i++;
+                while (i < len && (is_hex(s[i]) || s[i] == 'x' || s[i] == 'X' ||
+                                   s[i] == 'b' || s[i] == 'B' || s[i] == '.' || s[i] == '_')) i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_number;
+                continue;
+            }
+            if (isalpha(ch) || ch == '_') {
+                size_t st = i++;
+                while (i < len && is_id_c(s[i])) i++;
+                size_t wlen = i - st;
+                uint8_t col = VGA_COLOR_WHITE;
+                if (in_list_cs(s + st, wlen, kw_py_kw)) col = c_keyword;
+                else if (in_list_cs(s + st, wlen, kw_py_const)) col = c_dir;
+                else if (in_list_cs(s + st, wlen, kw_py_builtin)) col = c_reg;
+                else if (i < len && s[i] == '(') col = c_reg; /* Function call identifier */
+                for (size_t k = st; k < i; k++) fg_out[k] = col;
+                continue;
+            }
+            if (ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' ||
+                ch == ':' || ch == '=' || ch == ',' || ch == '+' || ch == '-' || ch == '*' || ch == '/') {
+                fg_out[i] = c_punct;
+            }
+            i++;
+        }
+        return;
+    }
+
+    /* Highlight system config syntax */
+    if (cur_file_type == FT_SYS) {
+        size_t a = 0;
+        while (a < len && (s[a] == ' ' || s[a] == '\t')) a++;
+        if (a < len && (s[a] == '#' || s[a] == ';')) {
+            for (size_t i = a; i < len; i++) fg_out[i] = c_comment;
+            return;
+        }
+        if (a < len && s[a] == '[') {
+            for (size_t i = a; i < len; i++) fg_out[i] = c_dir;
+            return;
+        }
+
+        /* Locate key-value assignment operator */
+        int eq_pos = -1;
+        {
+            int in_q = 0;
+            for (size_t i = a; i < len; i++) {
+                if (s[i] == '"' || s[i] == '\'') in_q = !in_q;
+                else if (!in_q && s[i] == '#') break;
+                else if (!in_q && s[i] == '=') { eq_pos = (int)i; break; }
+            }
+        }
+
+        size_t i = 0;
+        while (i < len) {
+            char ch = s[i];
+            if (ch == '#') {
+                for (; i < len; i++) fg_out[i] = c_comment;
+                break;
+            }
+            if (ch == '"' || ch == '\'') {
+                char q = ch;
+                fg_out[i++] = c_string;
+                while (i < len) {
+                    fg_out[i] = c_string;
+                    if (s[i++] == q) break;
+                }
+                continue;
+            }
+            if (ch == '=' || ch == '{' || ch == '}' || ch == ',') {
+                fg_out[i++] = (ch == '{' || ch == '}') ? c_dir : c_punct;
+                continue;
+            }
+            /* Highlight absolute filesystem paths */
+            if (ch == '/' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t' || s[i - 1] == '=')) {
+                size_t st = i++;
+                while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '"' && s[i] != ',') i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_path;
+                continue;
+            }
+            if (is_dig(ch)) {
+                size_t st = i++;
+                while (i < len && (is_hex(s[i]) || s[i] == 'x' || s[i] == 'X' || s[i] == '.')) i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_number;
+                continue;
+            }
+            if (isalpha(ch) || ch == '_' || ch == '-') {
+                size_t st = i++;
+                while (i < len && (is_id_c(s[i]) || s[i] == '-' || s[i] == '.')) i++;
+                size_t wlen = i - st;
+                uint8_t col = VGA_COLOR_WHITE;
+                if (eq_pos >= 0 && (int)i <= eq_pos) {
+                    col = c_keyword;
+                } else if (in_list_ci(s + st, wlen, kw_sys_key)) {
+                    col = c_keyword;
+                } else if (in_list_ci(s + st, wlen, kw_sys_val)) {
+                    col = c_reg;
+                }
+                for (size_t k = st; k < i; k++) fg_out[k] = col;
+                continue;
+            }
+            i++;
+        }
+        return;
+    }
+
+    /* Highlight shell script syntax */
+    if (cur_file_type == FT_BASH) {
+        size_t i = 0;
+        while (i < len) {
+            char ch = s[i];
+            if (ch == '#') {
+                uint8_t col = (i == 0 && len > 1 && s[1] == '!') ? c_dir : c_comment;
+                for (; i < len; i++) fg_out[i] = col;
+                break;
+            }
+            if (ch == '"' || ch == '\'') {
+                char q = ch;
+                fg_out[i++] = c_string;
+                while (i < len) {
+                    fg_out[i] = c_string;
+                    if (s[i++] == q) break;
+                }
+                continue;
+            }
+            if (ch == '$') {
+                size_t st = i++;
+                while (i < len && (is_id_c(s[i]) || s[i] == '{' || s[i] == '}')) i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_reg;
+                continue;
+            }
+            if (isalpha(ch) || ch == '_') {
+                size_t st = i++;
+                while (i < len && (is_id_c(s[i]) || s[i] == '-')) i++;
+                size_t wlen = i - st;
+                uint8_t col = in_list_cs(s + st, wlen, kw_bash_kw) ? c_keyword : VGA_COLOR_WHITE;
+                for (size_t k = st; k < i; k++) fg_out[k] = col;
+                continue;
+            }
+            i++;
+        }
+        return;
+    }
+
+    /* Highlight Markdown syntax */
+    if (cur_file_type == FT_MARKDOWN) {
+        size_t a = 0;
+        while (a < len && s[a] == ' ') a++;
+        if (a < len && s[a] == '#') {
+            for (size_t i = a; i < len; i++) fg_out[i] = c_keyword;
+            return;
+        }
+        if (a < len && s[a] == '>') {
+            for (size_t i = a; i < len; i++) fg_out[i] = c_string;
+            return;
+        }
+        if (a + 1 < len && (s[a] == '-' || s[a] == '*') && s[a + 1] == ' ') {
+            fg_out[a] = c_reg;
+        }
+        size_t i = 0;
+        while (i < len) {
+            if (s[i] == '`') {
+                fg_out[i++] = c_reg;
+                while (i < len && s[i] != '`') fg_out[i++] = c_reg;
+                if (i < len) fg_out[i++] = c_reg;
+                continue;
+            }
+            if (s[i] == '*' && i + 1 < len && s[i + 1] == '*') {
+                fg_out[i++] = c_dir; fg_out[i++] = c_dir;
+                while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '*')) fg_out[i++] = c_dir;
+                if (i + 1 < len) { fg_out[i++] = c_dir; fg_out[i++] = c_dir; }
+                continue;
+            }
+            i++;
+        }
+        return;
+    }
+
+    /* Highlight plain text notes */
+    {
+        size_t a = 0;
+        while (a < len && (s[a] == ' ' || s[a] == '\t')) a++;
+        /* Highlight horizontal divider lines */
+        if (a + 2 < len && ((s[a] == '=' && s[a + 1] == '=' && s[a + 2] == '=') ||
+                            (s[a] == '-' && s[a + 1] == '-' && s[a + 2] == '-'))) {
+            for (size_t i = a; i < len; i++) fg_out[i] = c_comment;
+            return;
+        }
+        /* Highlight comment lines */
+        if (a < len && (s[a] == '#' || (s[a] == '/' && a + 1 < len && s[a + 1] == '/'))) {
+            for (size_t i = a; i < len; i++) fg_out[i] = c_comment;
+            return;
+        }
+        /* Highlight uppercase or colon headings */
+        if (a < len && isalpha(s[a])) {
+            int has_alpha = 0, has_lower = 0;
+            for (size_t i = a; i < len; i++) {
+                if (s[i] >= 'a' && s[i] <= 'z') has_lower = 1;
+                if (isalpha(s[i])) has_alpha = 1;
+            }
+            if ((has_alpha && !has_lower && len - a >= 3) ||
+                (len > a + 2 && s[len - 1] == ':' && len - a <= 40)) {
+                for (size_t i = a; i < len; i++) fg_out[i] = c_keyword;
+                return;
+            }
+        }
+        /* Highlight list bullet prefix */
+        if (a + 1 < len && (s[a] == '-' || s[a] == '*' || s[a] == '+') && s[a + 1] == ' ') {
+            fg_out[a] = c_reg;
+        }
+        size_t i = 0;
+        while (i < len) {
+            char ch = s[i];
+            if (ch == '"' || ch == '\'') {
+                char q = ch;
+                fg_out[i++] = c_string;
+                while (i < len) {
+                    fg_out[i] = c_string;
+                    if (s[i++] == q) break;
+                }
+                continue;
+            }
+            if (ch == '/' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t')) {
+                size_t st = i++;
+                while (i < len && s[i] != ' ' && s[i] != '\t') i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_path;
+                continue;
+            }
+            if (is_dig(ch)) {
+                size_t st = i++;
+                while (i < len && (is_hex(s[i]) || s[i] == 'x' || s[i] == 'X' ||
+                                   s[i] == '.' || s[i] == '%' || s[i] == ':' || s[i] == '-')) i++;
+                for (size_t k = st; k < i; k++) fg_out[k] = c_number;
+                continue;
+            }
+            if (isalpha(ch) || ch == '_') {
+                size_t st = i++;
+                while (i < len && is_id_c(s[i])) i++;
+                size_t wlen = i - st;
+                uint8_t col = VGA_COLOR_WHITE;
+                if (str_eq_cs(s + st, wlen, "OK") || str_eq_cs(s + st, wlen, "DONE") ||
+                    str_eq_cs(s + st, wlen, "PASS") || str_eq_cs(s + st, wlen, "TIP") ||
+                    str_eq_cs(s + st, wlen, "NOTE")) {
+                    col = c_string;
+                } else if (str_eq_cs(s + st, wlen, "TODO") || str_eq_cs(s + st, wlen, "FIXME") ||
+                           str_eq_cs(s + st, wlen, "IMPORTANT") || str_eq_cs(s + st, wlen, "INFO")) {
+                    col = c_reg;
+                } else if (str_eq_cs(s + st, wlen, "ERROR") || str_eq_cs(s + st, wlen, "FAIL") ||
+                           str_eq_cs(s + st, wlen, "WARN") || str_eq_cs(s + st, wlen, "WARNING") ||
+                           str_eq_cs(s + st, wlen, "BUG")) {
+                    col = VGA_COLOR_LIGHT_RED;
+                }
+                for (size_t k = st; k < i; k++) fg_out[k] = col;
+                continue;
+            }
+            i++;
+        }
+    }
+}
+
+/* Direct VGA screen renderer */
+
+static void draw_gutter(size_t row, int line_1based, int is_cur_line, int is_err_line) {
+    uint8_t bg = is_err_line ? VGA_COLOR_RED : VGA_COLOR_BLACK;
+    uint8_t fg_num = is_err_line ? VGA_COLOR_WHITE
+                                 : (is_cur_line ? VGA_COLOR_YELLOW : VGA_COLOR_DARK_GREY);
+    uint8_t fg_sep = is_err_line ? VGA_COLOR_YELLOW
+                                 : (is_cur_line ? VGA_COLOR_LIGHT_CYAN : VGA_COLOR_DARK_GREY);
+
+    char num[8];
+    itoa(line_1based, num);
+    size_t nlen = strlen(num);
+
+    draw_cell(0, row, is_err_line ? '!' : ' ',
+              is_err_line ? VGA_COLOR_YELLOW : fg_num, bg);
+
+    /* Right-align 3-digit line number */
+    for (size_t c = 1; c <= 3; c++) {
+        size_t pad = (nlen < 3) ? (3 - nlen) : 0;
+        size_t idx = c - 1;
+        char ch = (idx >= pad && (idx - pad) < nlen) ? num[idx - pad] : ' ';
+        draw_cell(c, row, ch, fg_num, bg);
+    }
+    draw_cell(4, row, '|', fg_sep, bg);
 }
 
 static void em_render(void) {
-    for (size_t r = 0; r < EM_TEXT_ROWS; r++) {
-        for (size_t c = 0; c < VGA_WIDTH; c++) {
-            draw_cell(c, r, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+    ensure_cursor_visible();
+
+    int cur_l = 0, cur_c = 0;
+    get_cursor_line_col(&cur_l, &cur_c);
+    int total_lines = count_total_lines();
+
+    /* Seek to top visible line */
+    size_t pos = 0;
+    int line_idx = 0;
+    while (pos < buf_len && line_idx < scroll_line) {
+        if (buffer[pos] == '\n') line_idx++;
+        pos++;
+    }
+
+    static uint8_t line_fg[256];
+
+    for (size_t row = 0; row < EM_TEXT_ROWS; row++) {
+        int cur_line_num = scroll_line + (int)row + 1;
+        if (cur_line_num > total_lines) {
+            /* Draw empty tilde row */
+            draw_cell(0, row, ' ', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
+            draw_cell(1, row, ' ', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
+            draw_cell(2, row, '~', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
+            draw_cell(3, row, ' ', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
+            draw_cell(4, row, '|', VGA_COLOR_DARK_GREY, VGA_COLOR_BLACK);
+            for (size_t col = EM_GUTTER_W; col < VGA_WIDTH; col++) {
+                draw_cell(col, row, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+            }
+            continue;
+        }
+
+        size_t line_start = pos;
+        while (pos < buf_len && buffer[pos] != '\n') pos++;
+        size_t line_len = pos - line_start;
+        if (pos < buf_len && buffer[pos] == '\n') pos++;
+
+        const char *err_msg = get_line_error(cur_line_num);
+        int is_err = (err_msg != NULL);
+        int is_cur = ((int)row == (cur_l - scroll_line));
+        uint8_t row_bg = is_err ? VGA_COLOR_RED : VGA_COLOR_BLACK;
+
+        draw_gutter(row, cur_line_num, is_cur, is_err);
+
+        size_t hl_len = (line_len < sizeof(line_fg)) ? line_len : sizeof(line_fg);
+        highlight_line(buffer + line_start, hl_len, line_fg, is_err);
+
+        for (size_t c = 0; c < EM_TEXT_COLS; c++) {
+            size_t src_col = (size_t)scroll_col + c;
+            if (src_col < line_len) {
+                char ch = buffer[line_start + src_col];
+                uint8_t fg = (src_col < hl_len) ? line_fg[src_col] : VGA_COLOR_WHITE;
+                draw_cell(EM_GUTTER_W + c, row, ch, fg, row_bg);
+            } else {
+                draw_cell(EM_GUTTER_W + c, row, ' ', VGA_COLOR_WHITE, row_bg);
+            }
         }
     }
 
-    size_t r = 0;
-    size_t c = 0;
-    size_t i = 0;
-
-    while (i < buf_len && r < EM_TEXT_ROWS) {
-        if (is_word_char(buffer[i])) {
-            size_t w_start = i;
-            while (i < buf_len && is_word_char(buffer[i])) {
-                i++;
-            }
-            size_t w_len = i - w_start;
-            int typo = is_typo(buffer + w_start, w_len);
-
-            for (size_t k = 0; k < w_len && r < EM_TEXT_ROWS; k++) {
-                uint8_t fg = typo ? VGA_COLOR_LIGHT_RED : VGA_COLOR_WHITE;
-                draw_cell(c, r, buffer[w_start + k], fg, VGA_COLOR_BLACK);
-                c++;
-                if (c >= VGA_WIDTH) {
-                    c = 0;
-                    r++;
-                }
-            }
-        } else if (buffer[i] == '\n') {
-            r++;
-            c = 0;
-            i++;
-        } else {
-            draw_cell(c, r, buffer[i], VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
-            c++;
-            if (c >= VGA_WIDTH) {
-                c = 0;
-                r++;
-            }
-            i++;
-        }
-    }
-
-    /* Status row */
+    /* Render status bar */
     for (size_t col = 0; col < VGA_WIDTH; col++) {
         draw_cell(col, EM_STATUS_ROW, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLUE);
     }
 
-    char status[80];
-    status[0] = '\0';
-    if (mode == MODE_EDIT) {
-        if (cur_file_type == FT_BASH) {
-            strcat(status, "[EDIT:BASH] ");
-        } else if (cur_file_type == FT_PYTHON) {
-            strcat(status, "[EDIT:PYTHON] ");
-        } else if (cur_file_type == FT_MARKDOWN) {
-            strcat(status, "[EDIT:MARKDOWN] ");
-        } else {
-            strcat(status, "[EDIT] ");
-        }
-    } else {
-        strcat(status, "[COMMAND] ");
-    }
-    strcat(status, cur_filename);
-    strcat(status, " | ");
-
+    char status[96];
     char num[16];
-    size_t cur_r = 0;
-    size_t cur_c = 0;
-    get_cursor_row_col(&cur_r, &cur_c);
-    itoa((int)cur_r + 1, num);
-    strcat(status, num);
-    strcat(status, ":");
-    itoa((int)cur_c + 1, num);
-    strcat(status, num);
-    strcat(status, " | ");
-    itoa((int)buf_len, num);
-    strcat(status, num);
-    strcat(status, " B | Alt: cmd (;wsc ;q ;s ;-m)");
+    status[0] = '\0';
+    strncat(status, mode == MODE_COMMAND ? "[CMD:" : "[", sizeof(status) - strlen(status) - 1);
+    strncat(status, ft_label(cur_file_type), sizeof(status) - strlen(status) - 1);
+    strncat(status, "] ", sizeof(status) - strlen(status) - 1);
+    if (is_dirty) strncat(status, "*", sizeof(status) - strlen(status) - 1);
+    if (cur_filename) {
+        size_t fl = strlen(cur_filename);
+        const char *short_fn = (fl > 24) ? (cur_filename + fl - 24) : cur_filename;
+        strncat(status, short_fn, sizeof(status) - strlen(status) - 1);
+    }
+    strncat(status, " | L", sizeof(status) - strlen(status) - 1);
+    itoa(cur_l + 1, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "/", sizeof(status) - strlen(status) - 1);
+    itoa(total_lines, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, " C", sizeof(status) - strlen(status) - 1);
+    itoa(cur_c + 1, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, " | ", sizeof(status) - strlen(status) - 1);
+    itoa((int)buf_len, num); strncat(status, num, sizeof(status) - strlen(status) - 1);
+    strncat(status, "B", sizeof(status) - strlen(status) - 1);
 
-    for (size_t col = 0; status[col] && col < VGA_WIDTH; col++) {
+    for (size_t col = 0; status[col] && col < VGA_WIDTH - 14; col++) {
         draw_cell(col, EM_STATUS_ROW, status[col], VGA_COLOR_WHITE, VGA_COLOR_BLUE);
     }
 
-    /* Command / message row */
+    /* Render right-side diagnostic badge */
+    char badge[18];
+    badge[0] = '\0';
+    uint8_t b_fg = VGA_COLOR_LIGHT_GREEN;
+    uint8_t b_bg = VGA_COLOR_BLUE;
+    if (live_diag.error_count > 0) {
+        strcat(badge, " ERR:");
+        itoa(live_diag.error_count, num);
+        strcat(badge, num);
+        strcat(badge, " ");
+        b_fg = VGA_COLOR_YELLOW;
+        b_bg = VGA_COLOR_RED;
+    } else if (cur_file_type == FT_ASM || cur_file_type == FT_PYTHON || cur_file_type == FT_SYS) {
+        strcat(badge, " [OK] ");
+        b_fg = VGA_COLOR_LIGHT_GREEN;
+        b_bg = VGA_COLOR_BLUE;
+    }
+    size_t blen = strlen(badge);
+    if (blen > 0 && blen < VGA_WIDTH) {
+        size_t start_c = VGA_WIDTH - blen;
+        for (size_t k = 0; k < blen; k++) {
+            draw_cell(start_c + k, EM_STATUS_ROW, badge[k], b_fg, b_bg);
+        }
+    }
+
+    /* Render bottom command bar */
     for (size_t col = 0; col < VGA_WIDTH; col++) {
         draw_cell(col, EM_CMD_ROW, ' ', VGA_COLOR_WHITE, VGA_COLOR_BLACK);
     }
@@ -391,247 +984,428 @@ static void em_render(void) {
         }
         vga_update_cursor((int)cmd_len + 1, EM_CMD_ROW);
     } else {
-        for (size_t col = 0; msg_buf[col] && col < VGA_WIDTH; col++) {
-            draw_cell(col, EM_CMD_ROW, msg_buf[col], VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
-        }
-        if (cur_r < EM_TEXT_ROWS) {
-            vga_update_cursor((int)cur_c, (int)cur_r);
+        const char *cur_err = get_line_error(cur_l + 1);
+        if (cur_err != NULL && msg_buf[0] == '\0') {
+            char ebar[80];
+            ebar[0] = '\0';
+            strncat(ebar, " ! Line ", sizeof(ebar) - strlen(ebar) - 1);
+            itoa(cur_l + 1, num);
+            strncat(ebar, num, sizeof(ebar) - strlen(ebar) - 1);
+            strncat(ebar, " error: ", sizeof(ebar) - strlen(ebar) - 1);
+            strncat(ebar, cur_err, sizeof(ebar) - strlen(ebar) - 1);
+            size_t elen = strlen(ebar);
+            for (size_t col = 0; col < VGA_WIDTH; col++) {
+                char ch = (col < elen) ? ebar[col] : ' ';
+                draw_cell(col, EM_CMD_ROW, ch, VGA_COLOR_YELLOW, VGA_COLOR_RED);
+            }
+        } else if (msg_buf[0] != '\0') {
+            uint8_t mfg = msg_is_err ? VGA_COLOR_LIGHT_RED : VGA_COLOR_LIGHT_CYAN;
+            for (size_t col = 0; msg_buf[col] && col < VGA_WIDTH; col++) {
+                draw_cell(col, EM_CMD_ROW, msg_buf[col], mfg, VGA_COLOR_BLACK);
+            }
         } else {
-            vga_update_cursor(0, EM_TEXT_ROWS - 1);
+            const char *hint = (cur_file_type == FT_ASM)
+                ? "Alt:cmd | ;s Save | ;wsc Exit | ;c Build | ;r Run | ;e NextErr | ;h Help"
+                : "Alt:cmd | ;s Save | ;wsc Exit | ;q Quit | ;e NextErr | ;f Find | ;h Help";
+            for (size_t col = 0; hint[col] && col < VGA_WIDTH; col++) {
+                draw_cell(col, EM_CMD_ROW, hint[col], VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLACK);
+            }
         }
+
+        int scr_r = cur_l - scroll_line;
+        int scr_c = EM_GUTTER_W + (cur_c - scroll_col);
+        if (scr_r < 0) scr_r = 0;
+        if (scr_r >= EM_TEXT_ROWS) scr_r = EM_TEXT_ROWS - 1;
+        if (scr_c < EM_GUTTER_W) scr_c = EM_GUTTER_W;
+        if (scr_c >= VGA_WIDTH) scr_c = VGA_WIDTH - 1;
+        vga_update_cursor(scr_c, scr_r);
     }
 }
 
-static void em_save(void) {
+/* Editor actions and commands */
+
+static void set_msg(const char *m, int is_err) {
+    strncpy(msg_buf, m, sizeof(msg_buf) - 1);
+    msg_buf[sizeof(msg_buf) - 1] = '\0';
+    msg_is_err = is_err;
+}
+
+static int em_save(void) {
     if (!fs_find(cur_filename)) {
         if (fs_create(cur_filename) != 0) {
-            strcpy(msg_buf, "error: cannot create file");
-            return;
+            set_msg("error: cannot create file (filesystem full?)", 1);
+            return -1;
         }
     }
-    fs_write(cur_filename, buffer, buf_len);
+    if (fs_write(cur_filename, buffer, buf_len) != 0) {
+        set_msg("error: write failed", 1);
+        return -1;
+    }
     fs_log_change("EDITED", "root", cur_filename);
+    is_dirty = 0;
     char num[16];
-    strcpy(msg_buf, "saved ");
-    strcat(msg_buf, cur_filename);
-    strcat(msg_buf, " (");
+    msg_buf[0] = '\0';
+    strncat(msg_buf, "Saved ", sizeof(msg_buf) - strlen(msg_buf) - 1);
+    strncat(msg_buf, cur_filename, sizeof(msg_buf) - strlen(msg_buf) - 1);
+    strncat(msg_buf, " (", sizeof(msg_buf) - strlen(msg_buf) - 1);
     itoa((int)buf_len, num);
-    strcat(msg_buf, num);
-    strcat(msg_buf, " B)");
+    strncat(msg_buf, num, sizeof(msg_buf) - strlen(msg_buf) - 1);
+    strncat(msg_buf, " B)", sizeof(msg_buf) - strlen(msg_buf) - 1);
+    msg_is_err = 0;
+    return 0;
 }
 
-static void em_hop_error(void) {
-    size_t search_start = cursor_pos;
-    if (search_start < buf_len && is_word_char(buffer[search_start])) {
-        while (search_start < buf_len && is_word_char(buffer[search_start])) {
-            search_start++;
+static void em_jump_next_error(void) {
+    refresh_diagnostics();
+    if (live_diag.error_count == 0) {
+        set_msg("No errors found!", 0);
+        return;
+    }
+    int cur_l = 0, cur_c = 0;
+    get_cursor_line_col(&cur_l, &cur_c);
+    int cur_1 = cur_l + 1;
+
+    int chosen = 0;
+    for (int i = 0; i < live_diag.error_count; i++) {
+        if (live_diag.errors[i].line > cur_1) {
+            chosen = i;
+            break;
         }
     }
+    goto_line_1based(live_diag.errors[chosen].line);
+    msg_buf[0] = '\0'; /* Display row 24 error banner */
+}
 
-    size_t i = search_start;
-    while (i < buf_len) {
-        if (is_word_char(buffer[i])) {
-            size_t w_start = i;
-            while (i < buf_len && is_word_char(buffer[i])) {
-                i++;
-            }
-            if (is_typo(buffer + w_start, i - w_start)) {
-                cursor_pos = w_start;
-                strcpy(msg_buf, "hop to typo: '");
-                size_t len = i - w_start;
-                if (len > 16) len = 16;
-                char w_sub[20];
-                strncpy(w_sub, buffer + w_start, len);
-                w_sub[len] = '\0';
-                strcat(msg_buf, w_sub);
-                strcat(msg_buf, "'");
+static void em_delete_current_line(void) {
+    size_t start = cursor_pos;
+    while (start > 0 && buffer[start - 1] != '\n') start--;
+    size_t end = cursor_pos;
+    while (end < buf_len && buffer[end] != '\n') end++;
+    if (end < buf_len && buffer[end] == '\n') end++;
+    size_t del_len = end - start;
+    if (del_len == 0) return;
+
+    for (size_t k = start; k + del_len < buf_len; k++) {
+        buffer[k] = buffer[k + del_len];
+    }
+    buf_len -= del_len;
+    buffer[buf_len] = '\0';
+    cursor_pos = (start <= buf_len) ? start : buf_len;
+    is_dirty = 1;
+    refresh_diagnostics();
+    set_msg("Line deleted", 0);
+}
+
+static void em_find_text(const char *needle) {
+    if (!needle || needle[0] == '\0') {
+        set_msg("usage: ;f <text>", 1);
+        return;
+    }
+    size_t nlen = strlen(needle);
+    size_t start = (cursor_pos < buf_len) ? cursor_pos + 1 : 0;
+    for (size_t pass = 0; pass < 2; pass++) {
+        size_t from = (pass == 0) ? start : 0;
+        size_t to   = (pass == 0) ? buf_len : start;
+        for (size_t i = from; i + nlen <= to; i++) {
+            if (strncmp(buffer + i, needle, nlen) == 0) {
+                cursor_pos = i;
+                set_msg(pass == 0 ? "Match found" : "Match found (wrapped)", 0);
                 return;
             }
-        } else {
-            i++;
         }
     }
+    set_msg("Pattern not found", 1);
+}
 
-    i = 0;
-    while (i < search_start) {
-        if (is_word_char(buffer[i])) {
-            size_t w_start = i;
-            while (i < search_start && is_word_char(buffer[i])) {
-                i++;
-            }
-            if (is_typo(buffer + w_start, i - w_start)) {
-                cursor_pos = w_start;
-                strcpy(msg_buf, "hop to typo (wrap): '");
-                size_t len = i - w_start;
-                if (len > 16) len = 16;
-                char w_sub[20];
-                strncpy(w_sub, buffer + w_start, len);
-                w_sub[len] = '\0';
-                strcat(msg_buf, w_sub);
-                strcat(msg_buf, "'");
-                return;
-            }
-        } else {
-            i++;
+static void em_show_help_modal(void) {
+    for (int r = 2; r <= 21; r++) {
+        for (int c = 6; c <= 73; c++) {
+            char ch = ' ';
+            uint8_t fg = VGA_COLOR_WHITE;
+            uint8_t bg = VGA_COLOR_BLUE;
+            if (r == 2 || r == 21) { ch = '-'; fg = VGA_COLOR_LIGHT_CYAN; }
+            else if (c == 6 || c == 73) { ch = '|'; fg = VGA_COLOR_LIGHT_CYAN; }
+            draw_cell(c, r, ch, fg, bg);
         }
     }
+    static const char * const lines[] = {
+        "         em - Lightweight Syntax & Error-Aware Editor",
+        "",
+        " NAVIGATION:  Arrows, Home/End, PgUp/PgDn, Mouse Wheel, Tab (4 sp)",
+        " AUTO-INDENT: Enter preserves indent (+4 spaces after ':' in ASM/PY)",
+        " ERROR LINES: Highlighted in RED with '!' in the line gutter",
+        "",
+        " COMMAND MODE (Press Left Alt, then type command + Enter):",
+        "   ;s           Save file           ;wsc / ;wq   Save & exit",
+        "   ;q           Quit (safe check)   ;q!          Force quit",
+        "   ;c / ;build  Compile ASM file    ;r / ;run    Compile & run ASM",
+        "   ;e / ;-m     Jump to next error  ;g <N>       Go to line N",
+        "   ;f <text>    Find text           ;dd          Delete current line",
+        "   ;ft <mode>   Switch syntax (asm, py, txt, sys, sh, md)",
+        "",
+        " SYNTAX MODES: ASM, Python, Plain Text (.txt), System (.cfg/.sys),",
+        "               Bash (.sh), Markdown (.md)",
+        "",
+        "                [ Press any key to return to editor ]"
+    };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        uint8_t fg = (i == 0) ? VGA_COLOR_YELLOW :
+                     (i == 17) ? VGA_COLOR_LIGHT_GREEN : VGA_COLOR_WHITE;
+        for (size_t c = 0; lines[i][c] && 8 + c < 72; c++) {
+            draw_cell(8 + c, 3 + i, lines[i][c], fg, VGA_COLOR_BLUE);
+        }
+    }
+    vga_update_cursor(40, 20);
+    kbd_getchar();
+}
 
-    strcpy(msg_buf, "no typos found");
+static void em_build_or_run(int run_after) {
+    if (em_save() != 0) return;
+    refresh_diagnostics();
+
+    if (cur_file_type != FT_ASM) {
+        set_msg("Build/Run is for ASM files (.asm/.s) - use ;ft asm to switch", 1);
+        return;
+    }
+
+    if (live_diag.error_count > 0) {
+        goto_line_1based(live_diag.errors[0].line);
+        msg_buf[0] = '\0';
+        return;
+    }
+
+    if (!run_after) {
+        int res = compasm_compile_file(cur_filename, NULL, 2, 0, 0, 0, 0, 1);
+        if (res == 0) {
+            set_msg("compasm: built & optimized (-O2) successfully! Use ;r to run.", 0);
+        } else {
+            refresh_diagnostics();
+            if (live_diag.error_count > 0) {
+                goto_line_1based(live_diag.errors[0].line);
+                msg_buf[0] = '\0';
+            } else {
+                set_msg("compasm: build failed", 1);
+            }
+        }
+        return;
+    }
+
+    /* Run compiled binary on console */
+    vga_clear();
+    vga_set_color(VGA_COLOR_LIGHT_CYAN, VGA_COLOR_BLACK);
+    vga_puts("=== em: compasm build & run ===\n");
+    vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+    compasm_compile_file(cur_filename, NULL, 2, 0, 0, 0, 1, 0);
+    vga_set_color(VGA_COLOR_YELLOW, VGA_COLOR_BLACK);
+    vga_puts("\n[Press any key to return to em...]");
+    vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+    kbd_getchar();
+    refresh_diagnostics();
+    set_msg("Returned from program execution", 0);
 }
 
 static int execute_em_command(void) {
     cmd_buf[cmd_len] = '\0';
     const char *cmd = cmd_buf;
-    if (cmd[0] == ';') {
-        cmd++;
-    }
-    while (*cmd == ' ') {
-        cmd++;
-    }
+    if (cmd[0] == ';') cmd++;
+    while (*cmd == ' ') cmd++;
 
-    if (strcmp(cmd, "q") == 0) {
+    if (strcmp(cmd, "q!") == 0) {
         return 1;
-    } else if (strcmp(cmd, "s") == 0) {
+    } else if (strcmp(cmd, "q") == 0) {
+        if (is_dirty) {
+            set_msg("Unsaved changes! Use ;q! to force quit or ;wsc to save & quit", 1);
+        } else {
+            return 1;
+        }
+    } else if (strcmp(cmd, "s") == 0 || strcmp(cmd, "w") == 0) {
         em_save();
     } else if (strcmp(cmd, "wsc") == 0 || strcmp(cmd, "wq") == 0) {
-        em_save();
-        return 1;
-    } else if (strcmp(cmd, "-m") == 0) {
-        em_hop_error();
+        if (em_save() == 0) return 1;
+    } else if (strcmp(cmd, "-m") == 0 || strcmp(cmd, "e") == 0 || strcmp(cmd, "err") == 0) {
+        em_jump_next_error();
+    } else if (strcmp(cmd, "c") == 0 || strcmp(cmd, "build") == 0) {
+        em_build_or_run(0);
+    } else if (strcmp(cmd, "r") == 0 || strcmp(cmd, "run") == 0) {
+        em_build_or_run(1);
+    } else if (strcmp(cmd, "dd") == 0) {
+        em_delete_current_line();
+    } else if (strcmp(cmd, "h") == 0 || strcmp(cmd, "help") == 0) {
+        em_show_help_modal();
+    } else if (strncmp(cmd, "g ", 2) == 0) {
+        int ln = 0;
+        const char *p = cmd + 2;
+        while (*p == ' ') p++;
+        while (is_dig(*p)) { ln = ln * 10 + (*p - '0'); p++; }
+        if (ln > 0) {
+            goto_line_1based(ln);
+            set_msg("Jumped to line", 0);
+        } else {
+            set_msg("usage: ;g <line_number>", 1);
+        }
+    } else if (strncmp(cmd, "f ", 2) == 0) {
+        em_find_text(cmd + 2);
+    } else if (strncmp(cmd, "ft ", 3) == 0) {
+        const char *ft = cmd + 3;
+        while (*ft == ' ') ft++;
+        if (strcmp(ft, "asm") == 0) cur_file_type = FT_ASM;
+        else if (strcmp(ft, "py") == 0 || strcmp(ft, "python") == 0) cur_file_type = FT_PYTHON;
+        else if (strcmp(ft, "txt") == 0) cur_file_type = FT_TXT;
+        else if (strcmp(ft, "sys") == 0) cur_file_type = FT_SYS;
+        else if (strcmp(ft, "sh") == 0 || strcmp(ft, "bash") == 0) cur_file_type = FT_BASH;
+        else if (strcmp(ft, "md") == 0) cur_file_type = FT_MARKDOWN;
+        else { set_msg("modes: asm, py, txt, sys, sh, md", 1); mode = MODE_EDIT; cmd_len = 0; return 0; }
+        refresh_diagnostics();
+        set_msg("Syntax mode updated", 0);
     } else {
-        strcpy(msg_buf, "unknown command: ;");
-        strcat(msg_buf, cmd_buf);
+        char ub[80];
+        strcpy(ub, "Unknown command: ;");
+        strncat(ub, cmd, sizeof(ub) - strlen(ub) - 1);
+        strncat(ub, " (try ;h)", sizeof(ub) - strlen(ub) - 1);
+        set_msg(ub, 1);
     }
+
     mode = MODE_EDIT;
     cmd_len = 0;
     return 0;
 }
 
+/* Cursor movement and text editing */
+
 static void em_move_left(void) {
-    if (cursor_pos > 0) {
-        cursor_pos--;
-    }
+    if (cursor_pos > 0) cursor_pos--;
 }
 
 static void em_move_right(void) {
-    if (cursor_pos < buf_len) {
-        cursor_pos++;
-    }
+    if (cursor_pos < buf_len) cursor_pos++;
 }
 
 static void em_move_up(void) {
     size_t p = cursor_pos;
-    while (p > 0 && buffer[p - 1] != '\n') {
-        p--;
-    }
+    while (p > 0 && buffer[p - 1] != '\n') p--;
     if (p > 0) {
-        size_t prev_line_end = p - 1;
-        size_t prev_line_start = prev_line_end;
-        while (prev_line_start > 0 && buffer[prev_line_start - 1] != '\n') {
-            prev_line_start--;
-        }
-        size_t col_offset = cursor_pos - p;
-        size_t prev_line_len = prev_line_end - prev_line_start;
-        if (col_offset > prev_line_len) {
-            col_offset = prev_line_len;
-        }
-        cursor_pos = prev_line_start + col_offset;
+        size_t prev_end = p - 1;
+        size_t prev_start = prev_end;
+        while (prev_start > 0 && buffer[prev_start - 1] != '\n') prev_start--;
+        size_t col_off = cursor_pos - p;
+        size_t prev_len = prev_end - prev_start;
+        if (col_off > prev_len) col_off = prev_len;
+        cursor_pos = prev_start + col_off;
     }
 }
 
 static void em_move_down(void) {
     size_t p = cursor_pos;
-    while (p < buf_len && buffer[p] != '\n') {
-        p++;
-    }
+    while (p < buf_len && buffer[p] != '\n') p++;
     if (p < buf_len) {
         size_t line_start = cursor_pos;
-        while (line_start > 0 && buffer[line_start - 1] != '\n') {
-            line_start--;
-        }
-        size_t col_offset = cursor_pos - line_start;
-        size_t next_line_start = p + 1;
-        size_t next_line_end = next_line_start;
-        while (next_line_end < buf_len && buffer[next_line_end] != '\n') {
-            next_line_end++;
-        }
-        size_t next_line_len = next_line_end - next_line_start;
-        if (col_offset > next_line_len) {
-            col_offset = next_line_len;
-        }
-        cursor_pos = next_line_start + col_offset;
+        while (line_start > 0 && buffer[line_start - 1] != '\n') line_start--;
+        size_t col_off = cursor_pos - line_start;
+        size_t next_start = p + 1;
+        size_t next_end = next_start;
+        while (next_end < buf_len && buffer[next_end] != '\n') next_end++;
+        size_t next_len = next_end - next_start;
+        if (col_off > next_len) col_off = next_len;
+        cursor_pos = next_start + col_off;
     }
 }
 
 static void em_move_home(void) {
-    while (cursor_pos > 0 && buffer[cursor_pos - 1] != '\n') {
-        cursor_pos--;
-    }
+    while (cursor_pos > 0 && buffer[cursor_pos - 1] != '\n') cursor_pos--;
 }
 
 static void em_move_end(void) {
-    while (cursor_pos < buf_len && buffer[cursor_pos] != '\n') {
-        cursor_pos++;
+    while (cursor_pos < buf_len && buffer[cursor_pos] != '\n') cursor_pos++;
+}
+
+static void em_move_lines(int delta) {
+    if (delta < 0) {
+        for (int i = 0; i < -delta; i++) em_move_up();
+    } else {
+        for (int i = 0; i < delta; i++) em_move_down();
     }
 }
 
 static void em_delete_char(void) {
     if (cursor_pos < buf_len) {
-        for (size_t k = cursor_pos; k < buf_len - 1; k++) {
-            buffer[k] = buffer[k + 1];
-        }
+        for (size_t k = cursor_pos; k < buf_len - 1; k++) buffer[k] = buffer[k + 1];
         buf_len--;
         buffer[buf_len] = '\0';
+        is_dirty = 1;
+        refresh_diagnostics();
     }
 }
 
 static void em_backspace(void) {
     if (cursor_pos > 0) {
-        for (size_t k = cursor_pos - 1; k < buf_len - 1; k++) {
-            buffer[k] = buffer[k + 1];
-        }
+        for (size_t k = cursor_pos - 1; k < buf_len - 1; k++) buffer[k] = buffer[k + 1];
         buf_len--;
         cursor_pos--;
         buffer[buf_len] = '\0';
+        is_dirty = 1;
+        refresh_diagnostics();
     }
 }
 
-static void em_insert_char(char c) {
+static void em_insert_raw(char c) {
     if (buf_len < EM_BUF_SIZE - 1) {
-        for (size_t k = buf_len; k > cursor_pos; k--) {
-            buffer[k] = buffer[k - 1];
-        }
+        for (size_t k = buf_len; k > cursor_pos; k--) buffer[k] = buffer[k - 1];
         buffer[cursor_pos] = c;
         buf_len++;
         cursor_pos++;
         buffer[buf_len] = '\0';
+        is_dirty = 1;
     }
 }
+
+static void em_insert_char(char c) {
+    em_insert_raw(c);
+    refresh_diagnostics();
+}
+
+static void em_insert_newline_autoindent(void) {
+    /* Measure current line indentation */
+    size_t lstart = cursor_pos;
+    while (lstart > 0 && buffer[lstart - 1] != '\n') lstart--;
+    size_t indent = 0;
+    while (lstart + indent < cursor_pos && buffer[lstart + indent] == ' ') indent++;
+
+    /* Indent deeper after trailing colon */
+    int extra = 0;
+    if ((cur_file_type == FT_PYTHON || cur_file_type == FT_ASM) && cursor_pos > lstart) {
+        size_t p = cursor_pos;
+        while (p > lstart && buffer[p - 1] == ' ') p--;
+        if (p > lstart && buffer[p - 1] == ':') extra = 4;
+    }
+
+    em_insert_raw('\n');
+    size_t total = indent + (size_t)extra;
+    if (total > 24) total = 24;
+    for (size_t i = 0; i < total; i++) {
+        em_insert_raw(' ');
+    }
+    refresh_diagnostics();
+}
+
+/* System file confirmation dialog */
 
 int em_confirm_system_file(const char *filename) {
     if (!fs_is_system(filename)) {
         return 1;
     }
 
-    int selected = 1; /* 0 = OK, 1 = EXIT (default to safe option) */
+    int selected = 1; /* Default selection to EXIT */
 
     while (1) {
         vga_clear();
 
-        /* Draw a centered dialog box (rows 4..18, cols 8..72) */
         for (int r = 4; r <= 18; r++) {
             for (int c = 8; c <= 72; c++) {
                 char ch = ' ';
                 uint8_t fg = VGA_COLOR_WHITE;
                 uint8_t bg = VGA_COLOR_BLUE;
-
-                if (r == 4 || r == 18) {
-                    ch = '-';
-                    fg = VGA_COLOR_LIGHT_CYAN;
-                } else if (c == 8 || c == 72) {
-                    ch = '|';
-                    fg = VGA_COLOR_LIGHT_CYAN;
-                }
+                if (r == 4 || r == 18) { ch = '-'; fg = VGA_COLOR_LIGHT_CYAN; }
+                else if (c == 8 || c == 72) { ch = '|'; fg = VGA_COLOR_LIGHT_CYAN; }
                 draw_cell(c, r, ch, fg, bg);
             }
         }
@@ -657,42 +1431,40 @@ int em_confirm_system_file(const char *filename) {
         for (int i = 0; line5[i]; i++) draw_cell(12 + i, 13, line5[i], VGA_COLOR_LIGHT_GREY, VGA_COLOR_BLUE);
         for (int i = 0; line6[i]; i++) draw_cell(12 + i, 14, line6[i], VGA_COLOR_WHITE, VGA_COLOR_BLUE);
 
-        /* OK Button */
         uint8_t ok_fg = (selected == 0) ? VGA_COLOR_BLACK : VGA_COLOR_WHITE;
         uint8_t ok_bg = (selected == 0) ? VGA_COLOR_LIGHT_GREEN : VGA_COLOR_DARK_GREY;
         const char *ok_str = "   [ OK ]   ";
-        for (int i = 0; ok_str[i]; i++) {
-            draw_cell(22 + i, 16, ok_str[i], ok_fg, ok_bg);
-        }
+        for (int i = 0; ok_str[i]; i++) draw_cell(22 + i, 16, ok_str[i], ok_fg, ok_bg);
 
-        /* EXIT Button */
         uint8_t ex_fg = (selected == 1) ? VGA_COLOR_WHITE : VGA_COLOR_LIGHT_GREY;
         uint8_t ex_bg = (selected == 1) ? VGA_COLOR_RED : VGA_COLOR_DARK_GREY;
         const char *ex_str = "  [ EXIT ]  ";
-        for (int i = 0; ex_str[i]; i++) {
-            draw_cell(44 + i, 16, ex_str[i], ex_fg, ex_bg);
-        }
+        for (int i = 0; ex_str[i]; i++) draw_cell(44 + i, 16, ex_str[i], ex_fg, ex_bg);
 
         vga_update_cursor(selected == 0 ? 27 : 49, 16);
 
         int key = kbd_getchar();
-        if (key == KEY_LEFT) {
-            selected = 0;
-        } else if (key == KEY_RIGHT) {
-            selected = 1;
-        } else if (key == '\t' || key == KEY_UP || key == KEY_DOWN) {
-            selected = 1 - selected;
-        } else if (key == '\n') {
-            vga_clear();
-            return (selected == 0);
-        } else if (key == 27) {
-            vga_clear();
-            return 0;
-        }
+        if (key == KEY_LEFT) selected = 0;
+        else if (key == KEY_RIGHT) selected = 1;
+        else if (key == '\t' || key == KEY_UP || key == KEY_DOWN) selected = 1 - selected;
+        else if (key == '\n') { vga_clear(); return (selected == 0); }
+        else if (key == 27) { vga_clear(); return 0; }
     }
 }
 
+/* Main editor entry point */
+
 void em_run(const char *filename) {
+    struct fs_file *f = fs_find(filename);
+    if (f && f->is_dir) {
+        vga_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
+        vga_puts("em: cannot edit directory: ");
+        vga_puts(filename);
+        vga_putchar('\n');
+        vga_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+        return;
+    }
+
     if (!em_confirm_system_file(filename)) {
         return;
     }
@@ -700,19 +1472,20 @@ void em_run(const char *filename) {
     cur_filename = filename;
     buf_len = 0;
     cursor_pos = 0;
-    mode = MODE_EDIT; /* Direct writing mode */
+    scroll_line = 0;
+    scroll_col = 0;
+    mode = MODE_EDIT;
+    is_dirty = 0;
     cmd_len = 0;
     msg_buf[0] = '\0';
+    msg_is_err = 0;
 
-    /* Log file view */
     fs_log_change("VIEW", "root", filename);
 
-    struct fs_file *f = fs_find(filename);
+    f = fs_find(filename);
     if (f) {
         buf_len = f->size;
-        if (buf_len >= EM_BUF_SIZE) {
-            buf_len = EM_BUF_SIZE - 1;
-        }
+        if (buf_len >= EM_BUF_SIZE) buf_len = EM_BUF_SIZE - 1;
         memcpy(buffer, f->data, buf_len);
         buffer[buf_len] = '\0';
     } else {
@@ -721,6 +1494,17 @@ void em_run(const char *filename) {
     }
 
     detect_file_type();
+    refresh_diagnostics();
+
+    /* Auto-jump to first error line */
+    if (live_diag.error_count > 0) {
+        goto_line_1based(live_diag.errors[0].line);
+    } else {
+        const struct compasm_diag_report *last = compasm_get_last_diag();
+        if (last && last->error_count > 0 && strcmp(last->filename, filename) == 0) {
+            goto_line_1based(last->errors[0].line);
+        }
+    }
 
     em_render();
 
@@ -737,22 +1521,19 @@ void em_run(const char *filename) {
                     break;
                 }
             } else if (c == '\b') {
-                if (cmd_len > 0) {
-                    cmd_len--;
-                } else {
-                    mode = MODE_EDIT;
-                }
+                if (cmd_len > 0) cmd_len--;
+                else mode = MODE_EDIT;
             } else if (c >= 32 && c <= 126) {
                 if (cmd_len < sizeof(cmd_buf) - 1) {
                     cmd_buf[cmd_len++] = (char)c;
                 }
             }
         } else {
-            /* MODE_EDIT (Direct Writing) */
+            msg_buf[0] = '\0';
+            msg_is_err = 0;
             if (c == KEY_ALT) {
                 mode = MODE_COMMAND;
                 cmd_len = 0;
-                msg_buf[0] = '\0';
             } else if (c == KEY_UP) {
                 em_move_up();
             } else if (c == KEY_DOWN) {
@@ -765,17 +1546,23 @@ void em_run(const char *filename) {
                 em_move_home();
             } else if (c == KEY_END) {
                 em_move_end();
+            } else if (c == KEY_PGUP) {
+                em_move_lines(-15);
+            } else if (c == KEY_PGDN) {
+                em_move_lines(15);
+            } else if (c == KEY_SCROLL_UP) {
+                em_move_lines(-3);
+            } else if (c == KEY_SCROLL_DOWN) {
+                em_move_lines(3);
             } else if (c == KEY_DELETE) {
                 em_delete_char();
             } else if (c == '\b') {
                 em_backspace();
             } else if (c == '\n') {
-                em_insert_char('\n');
+                em_insert_newline_autoindent();
             } else if (c == '\t') {
-                em_insert_char(' ');
-                em_insert_char(' ');
-                em_insert_char(' ');
-                em_insert_char(' ');
+                for (int t = 0; t < 4; t++) em_insert_raw(' ');
+                refresh_diagnostics();
             } else if ((c >= 32 && c <= 255) && c != 127) {
                 em_insert_char((char)c);
             }
