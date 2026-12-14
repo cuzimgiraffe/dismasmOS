@@ -307,6 +307,7 @@ dismasmOS provides native commands including:
 | `dump` | `dump <address> [len]` | Displays formatted hexadecimal and ASCII memory dump |
 | `reg` | `reg` | Displays 64-bit general-purpose, control, and flag registers |
 | `asm` | `asm <hex\|mnemonic>` | Executes raw machine code or processor instructions dynamically |
+| ` <pipe>  wrk ` | `cat test.txt <pipe> wrk` | shows backround processes while executing a command/compile etc. |
 
 ---
 
